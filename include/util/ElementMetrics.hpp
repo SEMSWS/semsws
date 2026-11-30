@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file ElementMetrics.hpp
  * @brief Per-element geometric metrics used by CFL / PPW checks.
@@ -103,6 +104,33 @@ inline mfem::real_t ComputeElementMinGLLDistance(
     }
 
     return std::sqrt(min_dist_sq);
+}
+
+/**
+ * @brief The largest stable time step of element `e`,
+ *   dt_max(e) = cfl_factor · h_min_gll(e) / v_max(e).
+ *
+ * The one statement of the Courant check: the solver's check, its summary,
+ * `semsws --check`, evaluate_mesh and refine_mesh all call this, so they
+ * cannot disagree on a mesh.
+ */
+template<int Dim>
+inline mfem::real_t ElementDtMax(mfem::ParMesh& mesh, int e, int order,
+                                 mfem::real_t v_max, mfem::real_t cfl_factor)
+{
+    return cfl_factor * ComputeElementMinGLLDistance<Dim>(mesh, e, order) / v_max;
+}
+
+/**
+ * @brief Points per shortest wavelength in element `e`,
+ *   ppw(e) = (N+1) · v_min(e) / (f · h_max(e)),
+ * with h_max = GetElementSize(e, 2). The one statement of the resolution
+ * check, shared like ElementDtMax.
+ */
+inline mfem::real_t ElementPpw(mfem::Mesh& mesh, int e, int order,
+                               mfem::real_t v_min, mfem::real_t f)
+{
+    return (order + 1) * v_min / (f * mesh.GetElementSize(e, 2));
 }
 
 }  // namespace SEM

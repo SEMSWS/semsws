@@ -1,16 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
-Phase 3a bidirectional gate:
+Both directions:
 
 - `--no-coupling` path (SetCouplingEnabled(false)): the fluid-side receiver
   trace must be **bit-identical** between two runs that differ only in the
-  solid material's parameters. This locks in the escape hatch introduced
-  in Phase 3a so the Phase 1B independence invariant can still be re-armed
-  whenever needed (diagnostic, debugging, bisection).
+  solid material's parameters (the escape hatch for diagnosis and
+  bisection).
 
 - Default coupled path: flipping the solid's Vp by 2× MUST change the
-  fluid receiver trace by a non-trivial amount. If it doesn't, the
-  interface Apply*/Extract* path is a no-op and Phase 3a didn't actually
-  wire anything.
+  fluid receiver trace by a non-trivial amount; otherwise the interface
+  Apply*/Extract* path is a no-op.
 
 Also implicitly exercises the Dirichlet-attr filter on the fluid side
 (`attributes: [11, 12, 13]` in YAML — 12 is solid-only and must be
@@ -28,32 +27,17 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from mesher_probe import fluid_over_solid
+from conftest import sim_timeout  # noqa: E402
+
 
 TEST_DIR = Path(__file__).parent
 GENERATE_SCRIPT = TEST_DIR / "generate_probe_mesh.py"
 
 
 @pytest.fixture(scope="module")
-def probe_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "coupling_probe_facade",   # CMake build dir
-        build_dir / "bin" / "coupling_probe_facade",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"coupling_probe_facade not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
-
-
-@pytest.fixture(scope="module")
-def gmsh_available() -> None:
-    try:
-        import gmsh  # noqa: F401
-    except ImportError:
-        pytest.skip("gmsh python module not installed")
+def probe_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "coupling_probe_facade")
 
 
 LX, LY, LZ = 600.0, 300.0, 400.0
@@ -114,7 +98,7 @@ def _write_yaml(yaml_path: Path, mesh_name: str,
           # runs' fluid traces will still match (no actual coupling)
           # but the setup will abort — so this YAML implicitly tests
           # the Dirichlet-attr filter on the fluid side.
-          dirichlet: [11, 12, 13]
+          dirichlet: [outer]
         sources:
           list:
             - id: 1
@@ -154,7 +138,7 @@ def _run(exe: Path, yaml_file: Path, np_procs: int, mpi_cmd: str,
         cmd = [mpi_cmd, "-np", str(np_procs), str(exe),
                "--config", str(yaml_file), "--dim", "3", "--run",
                "--no-coupling"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(300),
                           cwd=yaml_file.parent)
     assert proc.returncode == 0, (
         f"exited {proc.returncode}\ncmd: {' '.join(cmd)}\n"
@@ -180,19 +164,15 @@ def _load_trace(outdir: Path) -> np.ndarray:
 
 
 @pytest.fixture(scope="module")
-def two_runs(tmp_path_factory, probe_exe, gmsh_available, mpi_cmd, request):
+def two_runs(tmp_path_factory, probe_exe, build_dir, mpi_cmd, request):
     np_procs = int(request.config.getoption("--np"))
     keep = bool(request.config.getoption("--keep-results"))
     work = tmp_path_factory.mktemp("coupling_independence")
 
-    mesh_file = work / "probe.msh"
-    subprocess.run(
-        ["python3", str(GENERATE_SCRIPT),
-         "--output", str(mesh_file),
-         "--lx", str(LX), "--ly", str(LY), "--lz", str(LZ),
-         "--nx", "6", "--ny", "3", "--nz-half", "4"],
-        check=True, capture_output=True, text=True,
-    )
+    mesh_file = fluid_over_solid(build_dir, work, "no_coupling_inde",
+                            lx=LX, ly=LY, lz=LZ,
+                            nx=6, ny=3,
+                            nz_half=4)
 
     run_a = work / "run_a"
     run_b = work / "run_b"

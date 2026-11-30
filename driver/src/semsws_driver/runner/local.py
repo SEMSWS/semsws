@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LocalRunner: asyncio subprocess driver for laptop / single node, dispatching
 concurrent shots via the LocalLauncher (mpirun by default).
 """
@@ -16,7 +17,9 @@ from typing import Optional, Sequence
 from .binding import BindingPolicy
 from .base import Runner, ShotResult, ShotTask
 from .launchers import launcher_for
-from .resources import Allocation, ResourcePool, Slot, detect_allocation
+from .resources import (
+    Allocation, ResourcePool, Slot, detect_allocation, log_slot_assignment,
+)
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +34,7 @@ class LocalRunner:
     gpus_per_shot: int = 0
     device_kind: str = "cpu"
     numa_aware: bool = False
+    launcher: str = ""
     allocation_override: Optional[Allocation] = None
 
     def submit(
@@ -59,6 +63,7 @@ class LocalRunner:
         async def _run_one(task: ShotTask) -> ShotResult:
             async with gate:
                 slot = await pool.acquire()
+                log_slot_assignment(log, task.shot_id, slot)
                 try:
                     return await _exec_shot(
                         task=task,
@@ -68,6 +73,7 @@ class LocalRunner:
                         binary=self.semsws_binary,
                         cpus_per_rank=self.cpus_per_rank,
                         scheduler="local",
+                        launcher=self.launcher,
                     )
                 finally:
                     await pool.release(slot)
@@ -85,9 +91,10 @@ async def _exec_shot(
     binary: str,
     cpus_per_rank: int,
     scheduler: str,
+    launcher: str = "",
 ) -> ShotResult:
     """Build the launcher command for this slot, run it, capture logs."""
-    launcher = launcher_for(scheduler)
+    launcher = launcher_for(scheduler, launcher)
     cmd = launcher.build(
         slot=slot,
         policy=binding,

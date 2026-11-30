@@ -1,0 +1,20 @@
+#!/bin/bash
+#PBS -q debug-g
+#PBS -l select=4:mpiprocs=1
+#PBS -l walltime=00:20:00
+#PBS -W group_list=YOUR_GROUP
+#PBS -j oe
+# Miyabi-G: one GH200 a node, so a 2-GPU shot spans two nodes. Two such
+# shots run at once on four nodes.
+cd "$PBS_O_WORKDIR" || exit 1
+module purge
+module load gcc/12.4.0 cuda/12.6 ompi-cuda/4.1.6-12.6
+cat > doctor_run.yaml <<YAML
+run:
+  binary: semsws
+  scheduler: pbs
+  ranks_per_shot: 2          # = GPUs per shot
+  shots_per_job: 2
+  device_kind: cuda
+YAML
+semsws-driver doctor --config doctor_run.yaml --workdir doctor_g --probe --bench

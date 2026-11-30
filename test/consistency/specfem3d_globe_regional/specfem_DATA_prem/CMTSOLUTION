@@ -1,0 +1,13 @@
+PDE 2000 1 1 0 0 0.0 38.3 141.3 30.0 0.0 0.0 test
+event name:     test
+time shift:     0.0000
+half duration:  10.0
+latitude:       38.3
+longitude:      141.3
+depth:          30.0
+Mrr:  3.000000e+24
+Mtt:  -5.000000e+24
+Mpp:  2.000000e+24
+Mrt:  4.000000e+24
+Mrp:  -6.000000e+24
+Mtp:  7.000000e+24

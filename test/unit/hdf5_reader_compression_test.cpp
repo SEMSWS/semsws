@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // hdf5_reader_compression_test — identical payload with/without gzip
 // yields bit-identical ReadOwnedChannels output.
 
@@ -14,13 +15,7 @@ using sem_test::MakeTempH5Path;
 using sem_test::PathGuard;
 using sem_test::WriteFixture;
 
-#define REQUIRE(expr) do { \
-    if (!(expr)) { \
-        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
-        std::exit(1); \
-    } \
-} while (0)
-
+#include "Require.hpp"
 int main() {
     const int N = 32;
     auto spec_u = MakeBasic2DSpec(N); spec_u.compress = false;

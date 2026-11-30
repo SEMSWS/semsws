@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Quantitative fluid-solid coupling benchmark WITH ATTENUATION:
 SEMSWS coupled facade vs SPECFEM3D reference seismograms.
@@ -5,10 +6,9 @@ SEMSWS coupled facade vs SPECFEM3D reference seismograms.
 Mirror of `test_coupling_vs_specfem.py` but with viscoelastic
 attenuation enabled on the SOLID side (Qkappa = Qmu = 40, f0 = 2 Hz,
 3 SLS). Acoustic attenuation is deliberately disabled on both sides:
-SPECFEM3D's acoustic solver skips attenuation at runtime regardless
-of the Mesh_Par_file Q_Kappa value (src/shared/get_attenuation_model.f90:326
-`if (ispec_is_elastic(ispec) .eqv. .false.) cycle`), so applying fluid
-Q in SEMSWS would make the two codes physically inequivalent.
+SPECFEM3D attenuates its elastic elements only, whatever Q the mesh
+gives the fluid, so applying fluid Q in SEMSWS would make the two codes
+physically inequivalent.
 
 See `examples/coupling_vs_specfem_visco/README.md` for the physics
 setup and how the reference was generated. The SPECFEM reference
@@ -27,6 +27,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+
+from interface_tagging import name_the_interface
+from conftest import sim_timeout  # noqa: E402
 
 
 TEST_DIR = Path(__file__).parent
@@ -50,23 +53,14 @@ SPECFEM_KIND_SUFFIX = {
 
 
 @pytest.fixture(scope="module")
-def main_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "semsws",   # CMake build dir
-        build_dir / "bin" / "semsws",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"semsws not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
+def main_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "semsws")
 
 
 @pytest.fixture(scope="module")
-def run_semsws_visco(tmp_path_factory, main_exe: Path, mpi_cmd: str,
-                     np_procs: int, device_type: str, request) -> Path:
+def run_semsws_visco(tmp_path_factory, main_exe: Path, build_dir: Path,
+                     mpi_cmd: str, np_procs: int, device_type: str,
+                     request) -> Path:
     """Copy the visco coupled inputs into a tmp workspace and run SEMSWS
     once for the module. Returns the receiver output directory.
 
@@ -84,6 +78,7 @@ def run_semsws_visco(tmp_path_factory, main_exe: Path, mpi_cmd: str,
     assert config_src.exists(), f"missing config overlay: {config_src}"
     shutil.copy(config_src, work / "coupled.yaml")
     shutil.copy(DATA_DIR / "probe.msh", work / "probe.msh")
+    name_the_interface(work, build_dir)
     (work / "out").mkdir(exist_ok=True)
 
     if mpi_cmd == "srun":
@@ -92,7 +87,7 @@ def run_semsws_visco(tmp_path_factory, main_exe: Path, mpi_cmd: str,
     else:
         cmd = ["mpirun", "-np", str(np_procs), str(main_exe),
                "--config", "coupled.yaml"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(600),
                           cwd=work)
     assert proc.returncode == 0, (
         f"SEMSWS exited {proc.returncode}\n"

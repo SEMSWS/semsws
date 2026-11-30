@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file ObservedResampler.hpp
  * @brief Optional time-axis resampler for observed data (Lanczos/linear).

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // observed_types_test — ParseObservedType + channel-name round-trip.
 
 #include "srcrecv/ObservedTypes.hpp"
@@ -6,13 +7,7 @@
 #include <cstdlib>
 #include <string>
 
-#define REQUIRE(expr) do { \
-    if (!(expr)) { \
-        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
-        std::exit(1); \
-    } \
-} while (0)
-
+#include "Require.hpp"
 int main() {
     using namespace SEM;
 

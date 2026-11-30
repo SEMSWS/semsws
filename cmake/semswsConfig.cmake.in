@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# semsws as a library for another CMake project:
+#   find_package(semsws REQUIRED)
+#   target_link_libraries(app PRIVATE semsws::sem)
+# The dependencies are found as semsws was built against them: the same MFEM,
+# MPI, HDF5, ADIOS2, yaml-cpp (and CUDA or OpenMP where MFEM uses them). A
+# dependency the consuming project has already found is used as it is.
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+set(SEMSWS_PRECISION "@SEM_PRECISION_WORD@")
+set(SEMSWS_USE_CUDA @SEM_USE_CUDA_BOOL@)
+set(_SEMSWS_yaml-cpp_DIR "@yaml-cpp_DIR@")
+set(_SEMSWS_adios2_DIR "@adios2_DIR@")
+set(_SEMSWS_HDF5_DIR "@HDF5_DIR@")
+
+# Where semsws's build found them, unless the consuming project says otherwise.
+foreach(_dep yaml-cpp adios2 HDF5)
+    if(NOT ${_dep}_DIR AND _SEMSWS_${_dep}_DIR)
+        set(${_dep}_DIR "${_SEMSWS_${_dep}_DIR}")
+    endif()
+endforeach()
+find_dependency(MPI COMPONENTS C CXX)
+find_dependency(yaml-cpp)
+find_dependency(adios2)
+find_dependency(HDF5 COMPONENTS C)
+
+# MFEM, built by CMake (MFEMConfig.cmake) or by make (config.mk): the target
+# `mfem` either way, as semsws's own build creates it.
+if(NOT TARGET mfem)
+    if(NOT MFEM_DIR)
+        set(MFEM_DIR "@SEM_MFEM_DIR@")
+    endif()
+    find_package(MFEM CONFIG QUIET PATHS "${MFEM_DIR}")
+    if(NOT MFEM_FOUND)
+        include("${CMAKE_CURRENT_LIST_DIR}/FindMFEMFromMakeConfig.cmake")
+    endif()
+    if(NOT TARGET mfem)
+        set(semsws_FOUND FALSE)
+        set(semsws_NOT_FOUND_MESSAGE "semsws: MFEM not found under ${MFEM_DIR}")
+        return()
+    endif()
+endif()
+if(@MFEM_USE_UMPIRE_BOOL@)
+    find_dependency(umpire CONFIG)
+endif()
+if(SEMSWS_USE_CUDA)
+    find_dependency(CUDAToolkit)
+endif()
+if(@MFEM_USE_OPENMP_BOOL@)
+    find_dependency(OpenMP COMPONENTS CXX)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/semswsTargets.cmake")
+check_required_components(semsws)

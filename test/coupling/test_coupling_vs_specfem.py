@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Quantitative fluid-solid coupling benchmark: SEMSWS coupled facade vs
 SPECFEM3D reference seismograms.
@@ -31,6 +32,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from interface_tagging import name_the_interface
+from conftest import sim_timeout  # noqa: E402
+
 
 TEST_DIR = Path(__file__).parent
 DATA_DIR = TEST_DIR / "specfem_3d_fluid_solid"
@@ -58,23 +62,14 @@ SPECFEM_KIND_SUFFIX = {
 
 
 @pytest.fixture(scope="module")
-def main_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "semsws",   # CMake build dir
-        build_dir / "bin" / "semsws",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"semsws not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
+def main_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "semsws")
 
 
 @pytest.fixture(scope="module")
-def run_semsws(tmp_path_factory, main_exe: Path, mpi_cmd: str,
-               np_procs: int, device_type: str, request) -> Path:
+def run_semsws(tmp_path_factory, main_exe: Path, build_dir: Path,
+               mpi_cmd: str, np_procs: int, device_type: str,
+               request) -> Path:
     """Copy inputs into a tmp workspace and run SEMSWS once for the module.
 
     Returns the SEMSWS receiver output directory. Reusing the same run
@@ -92,13 +87,14 @@ def run_semsws(tmp_path_factory, main_exe: Path, mpi_cmd: str,
     shutil.copy(config_src, work / "coupled.yaml")
     for fname in ("probe.msh", "source_time_function.txt"):
         shutil.copy(DATA_DIR / fname, work / fname)
+    name_the_interface(work, build_dir)
     (work / "out").mkdir(exist_ok=True)
 
     cmd = ["mpirun", "-np", str(np_procs), str(main_exe),
            "--config", "coupled.yaml"] if mpi_cmd != "srun" else \
           ["srun", "-n", str(np_procs), str(main_exe),
            "--config", "coupled.yaml"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(600),
                           cwd=work)
     assert proc.returncode == 0, (
         f"SEMSWS exited {proc.returncode}\n"

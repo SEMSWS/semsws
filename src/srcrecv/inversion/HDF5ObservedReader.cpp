@@ -1,22 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file HDF5ObservedReader.cpp
  * @brief HDF5 observed-data reader (catalog + per-rank hyperslab).
  *
- * Uses the HDF5 C API only (hdf5.h). The SEMSWS build environment has a
- * latent mismatch between the system-installed HDF5 C++ bindings (1.10 in
- * /usr/include/hdf5/serial) and the MFEM-linked C runtime (1.14 at
- * /home/kota/program_ubuntu/hdf5-1.14). The 1.14 install ships C headers
- * only, so sticking to the C API guarantees the headers we compile against
- * match the library we link/run against.
+ * Uses the HDF5 C API only (hdf5.h), so the headers always match the
+ * library linked at run time (C++ bindings may come from another HDF5).
  */
 
 #include "srcrecv/HDF5ObservedReader.hpp"
-#include "srcrecv/HDF5IOSchema.hpp"
+#include "geo/GeoCoords.hpp"
+#include "config/H5Read.hpp"
+#include "config/H5Util.hpp"
+#include "config/ObservationSchema.hpp"
+#include "srcrecv/DasFibre.hpp"
 #include "srcrecv/ObservedTypes.hpp"
 
 #include <hdf5.h>
 #include <mfem.hpp>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -24,151 +26,13 @@ namespace SEM {
 
 namespace {
 
-using HDF5Schema::kFormatVersionMajor;
-
 // Scoped HDF5 ID holder.
-struct H5Id {
-    hid_t id = -1;
-    enum Kind { File, Group, Dataset, Attr, Space, Type, Plist, None } kind = None;
-    H5Id() = default;
-    H5Id(hid_t i, Kind k) : id(i), kind(k) {}
-    H5Id(const H5Id&) = delete;
-    H5Id& operator=(const H5Id&) = delete;
-    H5Id(H5Id&& o) noexcept : id(o.id), kind(o.kind) { o.id = -1; o.kind = None; }
-    H5Id& operator=(H5Id&& o) noexcept {
-        reset();
-        id = o.id; kind = o.kind; o.id = -1; o.kind = None;
-        return *this;
-    }
-    ~H5Id() { reset(); }
-    void reset() {
-        if (id < 0) return;
-        switch (kind) {
-            case File:    H5Fclose(id); break;
-            case Group:   H5Gclose(id); break;
-            case Dataset: H5Dclose(id); break;
-            case Attr:    H5Aclose(id); break;
-            case Space:   H5Sclose(id); break;
-            case Type:    H5Tclose(id); break;
-            case Plist:   H5Pclose(id); break;
-            case None: break;
-        }
-        id = -1; kind = None;
-    }
-    operator hid_t() const { return id; }
-};
-
 [[noreturn]] void Abort(const std::string& msg) {
     MFEM_ABORT(msg);
 }
 
-bool AttrExists(hid_t loc, const char* name) {
-    return H5Aexists(loc, name) > 0;
-}
-
-std::string ReadStringAttr(hid_t loc, const char* name,
-                           const std::string& ctx) {
-    if (!AttrExists(loc, name)) {
-        Abort("HDF5 observed: missing required attribute '" +
-              std::string(name) + "' on " + ctx);
-    }
-    H5Id attr(H5Aopen(loc, name, H5P_DEFAULT), H5Id::Attr);
-    if (attr < 0) Abort("HDF5 observed: cannot open attr '" + std::string(name)
-                        + "' on " + ctx);
-    H5Id t(H5Aget_type(attr), H5Id::Type);
-    if (H5Tget_class(t) != H5T_STRING) {
-        Abort("HDF5 observed: attr '" + std::string(name) + "' on " + ctx
-              + " is not a string");
-    }
-    if (H5Tis_variable_str(t) > 0) {
-        char* buf = nullptr;
-        H5Id mtype(H5Tcopy(H5T_C_S1), H5Id::Type);
-        H5Tset_size(mtype, H5T_VARIABLE);
-        H5Tset_cset(mtype, H5T_CSET_UTF8);
-        if (H5Aread(attr, mtype, &buf) < 0 || buf == nullptr) {
-            Abort("HDF5 observed: failed reading string attr '"
-                  + std::string(name) + "' on " + ctx);
-        }
-        std::string out(buf);
-        H5Dvlen_reclaim(mtype, H5Aget_space(attr), H5P_DEFAULT, &buf);
-        return out;
-    } else {
-        size_t sz = H5Tget_size(t);
-        std::string out(sz, '\0');
-        if (H5Aread(attr, t, out.data()) < 0) {
-            Abort("HDF5 observed: failed reading string attr '"
-                  + std::string(name) + "' on " + ctx);
-        }
-        // Strip trailing NUL.
-        while (!out.empty() && out.back() == '\0') out.pop_back();
-        return out;
-    }
-}
-
-double ReadDoubleAttr(hid_t loc, const char* name, const std::string& ctx) {
-    if (!AttrExists(loc, name)) {
-        Abort("HDF5 observed: missing required attribute '" +
-              std::string(name) + "' on " + ctx);
-    }
-    H5Id a(H5Aopen(loc, name, H5P_DEFAULT), H5Id::Attr);
-    double v = 0.0;
-    if (H5Aread(a, H5T_NATIVE_DOUBLE, &v) < 0) {
-        Abort("HDF5 observed: failed reading double attr '" +
-              std::string(name) + "' on " + ctx);
-    }
-    return v;
-}
-
-int64_t ReadInt64Attr(hid_t loc, const char* name, const std::string& ctx) {
-    if (!AttrExists(loc, name)) {
-        Abort("HDF5 observed: missing required attribute '" +
-              std::string(name) + "' on " + ctx);
-    }
-    H5Id a(H5Aopen(loc, name, H5P_DEFAULT), H5Id::Attr);
-    int64_t v = 0;
-    if (H5Aread(a, H5T_NATIVE_INT64, &v) < 0) {
-        Abort("HDF5 observed: failed reading int64 attr '" +
-              std::string(name) + "' on " + ctx);
-    }
-    return v;
-}
-
-int ReadInt32Attr(hid_t loc, const char* name, const std::string& ctx) {
-    if (!AttrExists(loc, name)) {
-        Abort("HDF5 observed: missing required attribute '" +
-              std::string(name) + "' on " + ctx);
-    }
-    H5Id a(H5Aopen(loc, name, H5P_DEFAULT), H5Id::Attr);
-    int v = 0;
-    if (H5Aread(a, H5T_NATIVE_INT32, &v) < 0) {
-        Abort("HDF5 observed: failed reading int32 attr '" +
-              std::string(name) + "' on " + ctx);
-    }
-    return v;
-}
-
-void ReadPositionAttr(hid_t g, int space_dim, Vector& out,
-                      const std::string& ctx) {
-    if (!AttrExists(g, "position")) {
-        Abort("HDF5 observed: missing 'position' attr on " + ctx);
-    }
-    H5Id a(H5Aopen(g, "position", H5P_DEFAULT), H5Id::Attr);
-    H5Id sp(H5Aget_space(a), H5Id::Space);
-    int ndims = H5Sget_simple_extent_ndims(sp);
-    hsize_t dims[2] = {0, 0};
-    if (ndims >= 1) H5Sget_simple_extent_dims(sp, dims, nullptr);
-    hsize_t n = (ndims >= 1) ? dims[0] : 1;
-    if (static_cast<int>(n) != space_dim) {
-        Abort("HDF5 observed: 'position' on " + ctx +
-              " has size " + std::to_string(n) +
-              ", expected " + std::to_string(space_dim));
-    }
-    std::vector<double> buf(n);
-    if (H5Aread(a, H5T_NATIVE_DOUBLE, buf.data()) < 0) {
-        Abort("HDF5 observed: failed reading 'position' on " + ctx);
-    }
-    out.SetSize(space_dim);
-    for (int i = 0; i < space_dim; ++i) out(i) = static_cast<real_t>(buf[i]);
+double Axis(const Geo::Point3& v, int i) {
+    return i == 0 ? v.x : (i == 1 ? v.y : v.z);
 }
 
 struct ChannelProbe {
@@ -177,37 +41,31 @@ struct ChannelProbe {
 };
 
 const ChannelProbe kProbes[] = {
-    {HDF5Schema::kChannelVelocity,     ReceiverType::Velocity},
-    {HDF5Schema::kChannelDisplacement, ReceiverType::Displacement},
-    {HDF5Schema::kChannelAcceleration, ReceiverType::Acceleration},
-    {HDF5Schema::kChannelPressure,     ReceiverType::Pressure},
+    {"VEL",     ReceiverType::Velocity},
+    {"DISP", ReceiverType::Displacement},
+    {"ACC", ReceiverType::Acceleration},
+    {"PS",     ReceiverType::Pressure},
+    {"DAS_STRAIN",    ReceiverType::DasStrain},
+    {"DAS_RATE", ReceiverType::DasStrainRate},
 };
 
-bool LinkExists(hid_t loc, const char* name) {
-    return H5Lexists(loc, name, H5P_DEFAULT) > 0;
-}
-
-void ValidateChannelShape(hid_t ds, ReceiverType type,
-                          int space_dim, int n_samples,
-                          const std::string& ctx) {
-    H5Id sp(H5Dget_space(ds), H5Id::Space);
-    int ndims = H5Sget_simple_extent_ndims(sp);
-    hsize_t dims[3] = {0, 0, 0};
-    if (ndims > 0) H5Sget_simple_extent_dims(sp, dims, nullptr);
-    if (IsScalarObservedType(type)) {
-        if (ndims != 1 || static_cast<int>(dims[0]) != n_samples) {
-            Abort("HDF5 observed: " + ctx +
-                  " scalar channel shape mismatch (expect [" +
-                  std::to_string(n_samples) + "])");
-        }
-    } else {
-        if (ndims != 2 ||
-            static_cast<int>(dims[0]) != space_dim ||
-            static_cast<int>(dims[1]) != n_samples) {
-            Abort("HDF5 observed: " + ctx +
-                  " vector channel shape mismatch (expect [" +
-                  std::to_string(space_dim) + "," +
-                  std::to_string(n_samples) + "])");
+// The probes are the record keys in the order a station's records are read. They must be the receiver type table's recorded types, by its names,
+// all of them: a type added to the table and not here would be refused in
+// every bundle that carries it.
+void CheckProbesMatchTypeTable() {
+    const auto in_probes = [](ReceiverType t) {
+        for (const auto& p : kProbes) { if (p.type == t) return true; }
+        return false;
+    };
+    for (const auto& p : kProbes) {
+        MFEM_VERIFY(ReceiverTypeToObservedChannel(p.type) == p.name,
+                    "HDF5 observed: channel '" << p.name << "' is not the receiver "
+                    "type table's name for its type");
+    }
+    for (bool acoustic : {false, true}) {
+        for (ReceiverType t : RecordedReceiverTypes(acoustic)) {
+            MFEM_VERIFY(in_probes(t), "HDF5 observed: receiver type "
+                        << ReceiverTypeToString(t) << " has no channel probe");
         }
     }
 }
@@ -226,6 +84,230 @@ struct ErrStackGuard {
     }
 };
 
+
+// -----------------------------------------------------------------------------
+// Observation file 4.x
+// -----------------------------------------------------------------------------
+
+namespace OS = ObservationSchema;
+
+/// An observation file is 4.x; nothing before it is read.
+void RefuseNonObservationFile(hid_t file, const std::string& path) {
+    const std::string fv = H5Read::AttrText(file, OS::kAttrFormatVersion);
+    if (fv.substr(0, fv.find('.')) != OS::kFormatVersionMajor) {
+        Abort("HDF5 observed: " + path + " has format_version '" + fv + "'; an observation "
+              "file is " + OS::kFormatVersion + " (build it with semsws_driver.io.observation)");
+    }
+}
+
+std::string ShotDataV4(int shot_id) {
+    return std::string(OS::kGroupShots) + "/" + std::to_string(shot_id) + "/" + OS::kGroupData;
+}
+
+/// The name a record is asked for by: a station's, or "<fibre>:<k>".
+std::string RecordName(const std::string& name, long long channel) {
+    return channel ? name + ":" + std::to_string(channel) : name;
+}
+
+HDF5ObservedCatalog ReadCatalogV4(hid_t file, const std::string& path, int dim, int shot_id) {
+    using namespace H5Read;
+    HDF5ObservedCatalog cat;
+    cat.format_version = AttrText(file, OS::kAttrFormatVersion);
+    cat.dt = AttrDouble(file, OS::kAttrDt);
+    cat.t0 = AttrDouble(file, OS::kAttrT0);
+    cat.n_samples = static_cast<int>(AttrLong(file, OS::kAttrNSamples));
+    cat.space_dim = static_cast<int>(AttrLong(file, OS::kAttrSpaceDim));
+    if (cat.space_dim != dim) {
+        Abort("observation file " + path + ": space_dim " + std::to_string(cat.space_dim)
+              + ", the run is " + std::to_string(dim) + "D");
+    }
+    if (!Has(file, OS::kGroupReceivers)) {
+        Abort(path + " has not been placed on a mesh: run make_observation on it first");
+    }
+    H5Id rg(H5Gopen2(file, OS::kGroupReceivers, H5P_DEFAULT), H5Id::Group);
+    const auto names = Texts(rg, OS::kDatasetName);
+    const auto chan = Longs(rg, OS::kDatasetChannel);
+    const auto pos = Doubles(rg, OS::kDatasetPosition);
+    std::map<long long, DasChannel> das = ReadObservationDas(file, dim);
+    std::map<long long, HDF5ReceiverEntry> by_row;
+    const std::string data = ShotDataV4(shot_id);
+    if (!Has(file, data)) {
+        Abort("observation file " + path + ": shot " + std::to_string(shot_id)
+              + " has no records");
+    }
+    if (pos.size() != names.size() * static_cast<size_t>(dim)) {
+        Abort(path + ": /receivers/position holds " + std::to_string(pos.size())
+              + " values for " + std::to_string(names.size()) + " receivers in "
+              + std::to_string(dim) + "D");
+    }
+    H5Id dg(H5Gopen2(file, data.c_str(), H5P_DEFAULT), H5Id::Group);
+    for (const std::string& key : Children(dg)) {
+        H5Id kg(H5Gopen2(dg, key.c_str(), H5P_DEFAULT), H5Id::Group);
+        const ReceiverType type = ParseObservedType(key);
+        const auto rows = Longs(kg, OS::kDatasetRow);
+        // (R, n) for a scalar key, (R, dim, n) for a vector one; the weight,
+        // when there is one (else 1 throughout), the same.
+        const bool vector = key == "VEL" || key == "DISP" || key == "ACC";
+        std::vector<hsize_t> want{static_cast<hsize_t>(rows.size())};
+        if (vector) { want.push_back(static_cast<hsize_t>(dim)); }
+        want.push_back(static_cast<hsize_t>(cat.n_samples));
+        const bool has_weight = Has(kg, OS::kDatasetWeight);
+        for (const char* what : {OS::kDatasetData, OS::kDatasetWeight}) {
+            if (std::string(what) == OS::kDatasetWeight && !has_weight) { continue; }
+            H5Id ds(H5Dopen2(kg, what, H5P_DEFAULT), H5Id::Dataset);
+            if (ds.id < 0) { Abort(path + ": shot " + std::to_string(shot_id) + " " + key
+                                   + " has no " + what); }
+            H5Id sp(H5Dget_space(ds), H5Id::Space);
+            std::vector<hsize_t> got(static_cast<size_t>(H5Sget_simple_extent_ndims(sp)));
+            H5Sget_simple_extent_dims(sp, got.data(), nullptr);
+            if (got != want) {
+                Abort(path + ": shot " + std::to_string(shot_id) + " " + key + "/" + what
+                      + " is not (records" + (vector ? ", space_dim" : "") + ", n_samples)");
+            }
+        }
+        if (Has(kg, OS::kDatasetZne) && dim != 3) {
+            for (long long z : Longs(kg, OS::kDatasetZne)) {
+                if (z != 0) {
+                    Abort(path + ": shot " + std::to_string(shot_id) + " " + key
+                          + " has a zne record in a " + std::to_string(dim)
+                          + "D file; up/north/east is a frame of a 3D globe");
+                }
+            }
+        }
+        for (long long row : rows) {
+            if (row < 0 || row >= static_cast<long long>(names.size())) {
+                Abort(path + ": shot " + std::to_string(shot_id) + " " + key
+                      + " names row " + std::to_string(row) + " of /receivers");
+            }
+            HDF5ReceiverEntry& e = by_row[row];
+            const auto r = static_cast<size_t>(row);
+            if (e.name.empty()) {
+                e.name = RecordName(names[r], chan[r]);
+                e.position.SetSize(dim);
+                for (int d = 0; d < dim; d++) { e.position(d) = pos[r * dim + d]; }
+                const auto it = das.find(row);
+                if (it != das.end()) { e.das = std::make_shared<DasChannel>(it->second); }
+            }
+            e.channels.push_back({type, has_weight});
+        }
+    }
+    for (auto& [row, e] : by_row) { cat.receivers.push_back(std::move(e)); }
+    if (cat.receivers.empty()) { Abort("observation file " + path + " holds no records"); }
+    return cat;
+}
+
+std::vector<HDF5ObservedReader::OwnedChannelResult> ReadOwnedChannelsV4(
+    hid_t file, const std::string& path,
+    const std::vector<HDF5ObservedReader::OwnedChannelRequest>& requests, int shot_id) {
+    using namespace H5Read;
+    std::vector<HDF5ObservedReader::OwnedChannelResult> out(requests.size());
+    const int n = static_cast<int>(AttrLong(file, OS::kAttrNSamples));
+    H5Id dg(H5Gopen2(file, ShotDataV4(shot_id).c_str(), H5P_DEFAULT), H5Id::Group);
+    if (dg.id < 0) { Abort(path + ": no records for shot " + std::to_string(shot_id)); }
+    std::map<std::string, std::map<std::string, hsize_t>> index;   // key -> name -> i
+    for (size_t q = 0; q < requests.size(); q++) {
+        const auto& req = requests[q];
+        const std::string key = ObservedChannelName(req.type);
+        if (!index.count(key)) {
+            H5Id kg(H5Gopen2(dg, key.c_str(), H5P_DEFAULT), H5Id::Group);
+            if (kg.id < 0) { Abort(path + ": shot " + std::to_string(shot_id) + " has no " + key); }
+            const auto names = Texts(kg, OS::kDatasetName);
+            const auto chan = Longs(kg, OS::kDatasetChannel);
+            auto& m = index[key];
+            for (size_t i = 0; i < names.size(); i++) { m[RecordName(names[i], chan[i])] = i; }
+        }
+        const auto it = index[key].find(req.receiver_name);
+        if (it == index[key].end()) {
+            Abort(path + ": shot " + std::to_string(shot_id) + " has no " + key + " of "
+                  + req.receiver_name);
+        }
+        H5Id kg(H5Gopen2(dg, key.c_str(), H5P_DEFAULT), H5Id::Group);
+        auto& res = out[q];
+        // A record given as up/north/east at its station (a geographic file's):
+        // turned to x/y/z with the station's frame, as a run writes zne.
+        bool zne = false;
+        Geo::LocalFrame frame{};
+        if (Has(kg, OS::kDatasetZne)) {
+            zne = Longs(kg, OS::kDatasetZne)[it->second] != 0;
+            if (zne) {
+                const auto rows = Longs(kg, OS::kDatasetRow);
+                H5Id rg(H5Gopen2(file, OS::kGroupReceivers, H5P_DEFAULT), H5Id::Group);
+                const auto pos = Doubles(rg, OS::kDatasetPosition);
+                const double* x = &pos[static_cast<size_t>(rows[it->second]) * 3];
+                frame = Geo::FrameAt(Geo::Point3{x[0], x[1], x[2]});
+            }
+        }
+        if (zne) {
+            auto block = [&](const char* what) {
+                H5Id ds(H5Dopen2(kg, what, H5P_DEFAULT), H5Id::Dataset);
+                H5Id fsp(H5Dget_space(ds), H5Id::Space);
+                hsize_t start[3] = {it->second, 0, 0}, count[3] = {1, 3, static_cast<hsize_t>(n)};
+                H5Sselect_hyperslab(fsp, H5S_SELECT_SET, start, nullptr, count, nullptr);
+                hsize_t m = 3 * static_cast<hsize_t>(n);
+                H5Id msp(H5Screate_simple(1, &m, nullptr), H5Id::Space);
+                std::vector<float> b(static_cast<size_t>(m));
+                if (H5Dread(ds, H5T_NATIVE_FLOAT, msp, fsp, H5P_DEFAULT, b.data()) < 0) {
+                    Abort(path + ": cannot read " + key + " of " + req.receiver_name);
+                }
+                return b;
+            };
+            const std::vector<float> d = block(OS::kDatasetData);
+            const double axis[3] = {Axis(frame.up, req.component), Axis(frame.north, req.component),
+                                    Axis(frame.east, req.component)};
+            res.data.assign(static_cast<size_t>(n), 0.0f);
+            for (int t = 0; t < n; ++t) {
+                double v = 0.0;
+                for (int r = 0; r < 3; ++r) { v += axis[r] * d[static_cast<size_t>(r) * n + t]; }
+                res.data[static_cast<size_t>(t)] = static_cast<float>(v);
+            }
+            if (req.want_weight && Has(kg, OS::kDatasetWeight)) {
+                // Equal on Z, N and E: the same weight on any axes. Otherwise
+                // the row of Z, N or E with the station's frame, applied there
+                // by the misfit.
+                const std::vector<float> wb = block(OS::kDatasetWeight);
+                const size_t nn = static_cast<size_t>(n);
+                bool equal = true;
+                for (size_t t = 0; t < nn && equal; ++t) {
+                    equal = wb[nn + t] == wb[t] && wb[2 * nn + t] == wb[t];
+                }
+                const size_t row = equal ? 0 : static_cast<size_t>(req.component);
+                res.weight.assign(wb.begin() + static_cast<long>(row * nn),
+                                  wb.begin() + static_cast<long>((row + 1) * nn));
+                res.has_weight = true;
+                if (!equal) {
+                    res.weight_in_zne = true;
+                    const Geo::Point3* rows3[3] = {&frame.up, &frame.north, &frame.east};
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c) { res.zne_frame[3 * r + c] = Axis(*rows3[r], c); }
+                    }
+                }
+            }
+            continue;
+        }
+        for (const char* what : {OS::kDatasetData, OS::kDatasetWeight}) {
+            const bool weight = std::string(what) == OS::kDatasetWeight;
+            // A key without a weight is weighted 1 throughout.
+            if (weight && !(req.want_weight && Has(kg, what))) { continue; }
+            H5Id ds(H5Dopen2(kg, what, H5P_DEFAULT), H5Id::Dataset);
+            H5Id fsp(H5Dget_space(ds), H5Id::Space);
+            const int rank = H5Sget_simple_extent_ndims(fsp);
+            std::vector<hsize_t> start(static_cast<size_t>(rank), 0), count(static_cast<size_t>(rank), 1);
+            start[0] = it->second;
+            if (rank == 3) { start[1] = static_cast<hsize_t>(std::max(req.component, 0)); }
+            count[static_cast<size_t>(rank - 1)] = static_cast<hsize_t>(n);
+            H5Sselect_hyperslab(fsp, H5S_SELECT_SET, start.data(), nullptr, count.data(), nullptr);
+            hsize_t mdim = static_cast<hsize_t>(n);
+            H5Id msp(H5Screate_simple(1, &mdim, nullptr), H5Id::Space);
+            std::vector<float>& buf = weight ? res.weight : res.data;
+            buf.assign(static_cast<size_t>(n), 0.0f);
+            if (H5Dread(ds, H5T_NATIVE_FLOAT, msp, fsp, H5P_DEFAULT, buf.data()) < 0) {
+                Abort(path + ": cannot read " + key + " of " + req.receiver_name);
+            }
+            if (weight) { res.has_weight = true; }
+        }
+    }
+    return out;
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -236,162 +318,14 @@ HDF5ObservedCatalog
 HDF5ObservedReader::ReadCatalog(const std::string& path,
                                 int expected_space_dim,
                                 int shot_id) {
-    HDF5ObservedCatalog cat;
+    CheckProbesMatchTypeTable();
     ErrStackGuard eg;
-
     H5Id file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Id::File);
     if (file < 0) {
         Abort("HDF5 observed: cannot open file " + path);
     }
-
-    cat.format_version = ReadStringAttr(file, HDF5Schema::kAttrFormatVersion,
-                                        path);
-    std::string major = cat.format_version.substr(
-        0, cat.format_version.find('.'));
-    if (major != kFormatVersionMajor) {
-        Abort("HDF5 observed: unsupported format_version '" +
-              cat.format_version + "' in " + path +
-              " (expected major " + std::string(kFormatVersionMajor) +
-              "). Run driver/tools/migrate_observed_v1_to_v2.py to upgrade.");
-    }
-    cat.dt        = ReadDoubleAttr(file, HDF5Schema::kAttrDt, path);
-    cat.t0        = ReadDoubleAttr(file, HDF5Schema::kAttrT0, path);
-    cat.n_samples = static_cast<int>(
-        ReadInt64Attr(file, HDF5Schema::kAttrNSamples, path));
-    cat.space_dim = ReadInt32Attr(file, HDF5Schema::kAttrSpaceDim, path);
-
-    // F14: units must be "SI" if present. Missing attribute is treated as
-    // "SI" for backward-compat with v2.0 fixtures that pre-date the writer
-    // emitting it. Any other value is rejected.
-    if (AttrExists(file, HDF5Schema::kAttrUnits)) {
-        const std::string u = ReadStringAttr(file, HDF5Schema::kAttrUnits, path);
-        if (u != HDF5Schema::kDefaultUnits) {
-            Abort("HDF5 observed: '" + std::string(HDF5Schema::kAttrUnits) +
-                  "'='" + u + "' in " + path + " — only '" +
-                  HDF5Schema::kDefaultUnits + "' is supported (F14)");
-        }
-    }
-
-    if (cat.space_dim != expected_space_dim) {
-        Abort("HDF5 observed: file " + path +
-              " has space_dim=" + std::to_string(cat.space_dim) +
-              ", simulation Dim=" + std::to_string(expected_space_dim));
-    }
-    if (cat.n_samples <= 0) {
-        Abort("HDF5 observed: file " + path +
-              " has n_samples=" + std::to_string(cat.n_samples));
-    }
-
-    // Navigate /shots/<NNNN>/receivers/...
-    const std::string shot_path = HDF5Schema::ShotGroupPath(shot_id);
-    if (!LinkExists(file, HDF5Schema::kGroupShots)) {
-        Abort("HDF5 observed: file " + path + " has no /" +
-              HDF5Schema::kGroupShots + " group (v2.0 schema required)");
-    }
-    if (!LinkExists(file, shot_path.c_str())) {
-        Abort("HDF5 observed: file " + path + " has no /" + shot_path +
-              " group (shot_id=" + std::to_string(shot_id) + ")");
-    }
-    H5Id gshot(H5Gopen2(file, shot_path.c_str(), H5P_DEFAULT), H5Id::Group);
-    if (gshot < 0) {
-        Abort("HDF5 observed: cannot open /" + shot_path + " in " + path);
-    }
-    if (!LinkExists(gshot, HDF5Schema::kGroupReceivers)) {
-        Abort("HDF5 observed: " + path + ":/" + shot_path + " has no " +
-              HDF5Schema::kGroupReceivers + " group");
-    }
-    H5Id grecv(H5Gopen2(gshot, HDF5Schema::kGroupReceivers, H5P_DEFAULT),
-               H5Id::Group);
-    if (grecv < 0) {
-        Abort("HDF5 observed: cannot open /" + shot_path + "/" +
-              HDF5Schema::kGroupReceivers + " in " + path);
-    }
-
-    H5G_info_t ginfo{};
-    H5Gget_info(grecv, &ginfo);
-    cat.receivers.reserve(static_cast<size_t>(ginfo.nlinks));
-
-    for (hsize_t i = 0; i < ginfo.nlinks; ++i) {
-        char namebuf[256];
-        ssize_t len = H5Lget_name_by_idx(grecv, ".", H5_INDEX_NAME, H5_ITER_INC,
-                                         i, namebuf, sizeof(namebuf),
-                                         H5P_DEFAULT);
-        if (len <= 0) continue;
-        std::string rname(namebuf, static_cast<size_t>(len));
-        std::string ctx = path + ":/receivers/" + rname;
-
-        H5Id g(H5Gopen2(grecv, rname.c_str(), H5P_DEFAULT), H5Id::Group);
-        if (g < 0) Abort("HDF5 observed: cannot open " + ctx);
-
-        HDF5ReceiverEntry entry;
-        entry.name = rname;
-        ReadPositionAttr(g, cat.space_dim, entry.position, ctx);
-
-        // F13: validate that every dataset under this receiver group is
-        // a recognised channel or weight_<channel>. Reject unknown names
-        // (e.g. legacy "gradient" / "GRAD") so writers can't smuggle in
-        // out-of-spec data.
-        H5G_info_t recv_info{};
-        H5Gget_info(g, &recv_info);
-        for (hsize_t k = 0; k < recv_info.nlinks; ++k) {
-            char childbuf[256];
-            ssize_t clen = H5Lget_name_by_idx(g, ".", H5_INDEX_NAME,
-                                              H5_ITER_INC, k, childbuf,
-                                              sizeof(childbuf), H5P_DEFAULT);
-            if (clen <= 0) continue;
-            const std::string cname(childbuf, static_cast<size_t>(clen));
-            bool is_known = false;
-            for (const auto& p : kProbes) {
-                if (cname == p.name ||
-                    cname == std::string("weight_") + p.name) {
-                    is_known = true; break;
-                }
-            }
-            if (!is_known) {
-                Abort("HDF5 observed: " + ctx + " has unknown dataset '" +
-                      cname + "' (F13: only " +
-                      std::string(HDF5Schema::kChannelPressure) + ", " +
-                      HDF5Schema::kChannelVelocity + ", " +
-                      HDF5Schema::kChannelDisplacement + ", " +
-                      HDF5Schema::kChannelAcceleration + " and weight_<*> "
-                      "are allowed)");
-            }
-        }
-
-        for (const auto& probe : kProbes) {
-            if (!LinkExists(g, probe.name)) continue;
-            H5Id ds(H5Dopen2(g, probe.name, H5P_DEFAULT), H5Id::Dataset);
-            if (ds < 0) {
-                Abort("HDF5 observed: cannot open dataset " + ctx
-                      + "/" + probe.name);
-            }
-            ValidateChannelShape(ds, probe.type, cat.space_dim, cat.n_samples,
-                                 ctx + "/" + probe.name);
-            HDF5ChannelDescriptor ch;
-            ch.type = probe.type;
-            std::string wname = std::string("weight_") + probe.name;
-            ch.has_weight = LinkExists(g, wname.c_str());
-            if (ch.has_weight) {
-                H5Id wds(H5Dopen2(g, wname.c_str(), H5P_DEFAULT), H5Id::Dataset);
-                if (wds < 0) {
-                    Abort("HDF5 observed: cannot open " + ctx + "/" + wname);
-                }
-                ValidateChannelShape(wds, probe.type, cat.space_dim,
-                                     cat.n_samples, ctx + "/" + wname);
-            }
-            entry.channels.push_back(ch);
-        }
-        if (entry.channels.empty()) {
-            Abort("HDF5 observed: receiver " + ctx
-                  + " has no recognized channel dataset");
-        }
-        cat.receivers.push_back(std::move(entry));
-    }
-
-    if (cat.receivers.empty()) {
-        Abort("HDF5 observed: file " + path + " contains no receivers");
-    }
-    return cat;
+    RefuseNonObservationFile(file, path);
+    return ReadCatalogV4(file, path, expected_space_dim, shot_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -410,110 +344,8 @@ HDF5ObservedReader::ReadOwnedChannels(
     ErrStackGuard eg;
     H5Id file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Id::File);
     if (file < 0) Abort("HDF5 observed: cannot open file " + path);
-
-    int n_samples = static_cast<int>(
-        ReadInt64Attr(file, HDF5Schema::kAttrNSamples, path));
-    int space_dim = ReadInt32Attr(file, HDF5Schema::kAttrSpaceDim, path);
-
-    const std::string shot_path = HDF5Schema::ShotGroupPath(shot_id);
-    H5Id gshot(H5Gopen2(file, shot_path.c_str(), H5P_DEFAULT), H5Id::Group);
-    if (gshot < 0) {
-        Abort("HDF5 observed: cannot open /" + shot_path + " in " + path);
-    }
-    H5Id grecv(H5Gopen2(gshot, HDF5Schema::kGroupReceivers, H5P_DEFAULT),
-               H5Id::Group);
-    if (grecv < 0) {
-        Abort("HDF5 observed: no /" + shot_path + "/" +
-              HDF5Schema::kGroupReceivers + " in " + path);
-    }
-
-    for (size_t i = 0; i < requests.size(); ++i) {
-        const auto& req = requests[i];
-        auto& res = out[i];
-        const char* cname = ObservedChannelName(req.type);
-        std::string ctx = path + ":/receivers/" + req.receiver_name
-                          + "/" + cname;
-
-        H5Id g(H5Gopen2(grecv, req.receiver_name.c_str(), H5P_DEFAULT),
-               H5Id::Group);
-        if (g < 0) Abort("HDF5 observed: cannot open receiver group " + ctx);
-
-        H5Id ds(H5Dopen2(g, cname, H5P_DEFAULT), H5Id::Dataset);
-        if (ds < 0) Abort("HDF5 observed: cannot open " + ctx);
-        H5Id fsp(H5Dget_space(ds), H5Id::Space);
-
-        res.data.assign(n_samples, 0.0f);
-
-        if (IsScalarObservedType(req.type)) {
-            if (req.component != -1) {
-                Abort("HDF5 observed: scalar channel " + ctx +
-                      " requested with component=" + std::to_string(req.component));
-            }
-            hsize_t mdims[1] = { static_cast<hsize_t>(n_samples) };
-            H5Id msp(H5Screate_simple(1, mdims, nullptr), H5Id::Space);
-            if (H5Dread(ds, H5T_NATIVE_FLOAT, msp, fsp, H5P_DEFAULT,
-                        res.data.data()) < 0) {
-                Abort("HDF5 observed: read failure on " + ctx);
-            }
-        } else {
-            if (req.component < 0 || req.component >= space_dim) {
-                Abort("HDF5 observed: vector channel " + ctx +
-                      " requested with out-of-range component=" +
-                      std::to_string(req.component));
-            }
-            hsize_t offset[2] = { static_cast<hsize_t>(req.component), 0 };
-            hsize_t count[2]  = { 1, static_cast<hsize_t>(n_samples) };
-            if (H5Sselect_hyperslab(fsp, H5S_SELECT_SET, offset, nullptr,
-                                    count, nullptr) < 0) {
-                Abort("HDF5 observed: hyperslab select failed on " + ctx);
-            }
-            hsize_t mdims[1] = { static_cast<hsize_t>(n_samples) };
-            H5Id msp(H5Screate_simple(1, mdims, nullptr), H5Id::Space);
-            if (H5Dread(ds, H5T_NATIVE_FLOAT, msp, fsp, H5P_DEFAULT,
-                        res.data.data()) < 0) {
-                Abort("HDF5 observed: hyperslab read failure on " + ctx);
-            }
-        }
-
-        if (req.want_weight) {
-            std::string wname = std::string("weight_") + cname;
-            if (H5Lexists(g, wname.c_str(), H5P_DEFAULT) > 0) {
-                res.has_weight = true;
-                res.weight.assign(n_samples, 0.0f);
-                H5Id wds(H5Dopen2(g, wname.c_str(), H5P_DEFAULT),
-                         H5Id::Dataset);
-                if (wds < 0) {
-                    Abort("HDF5 observed: cannot open " + ctx + " weight");
-                }
-                H5Id wfsp(H5Dget_space(wds), H5Id::Space);
-                if (IsScalarObservedType(req.type)) {
-                    hsize_t mdims[1] = { static_cast<hsize_t>(n_samples) };
-                    H5Id msp(H5Screate_simple(1, mdims, nullptr), H5Id::Space);
-                    if (H5Dread(wds, H5T_NATIVE_FLOAT, msp, wfsp, H5P_DEFAULT,
-                                res.weight.data()) < 0) {
-                        Abort("HDF5 observed: weight read failure on " + ctx);
-                    }
-                } else {
-                    hsize_t offset[2] = {
-                        static_cast<hsize_t>(req.component), 0 };
-                    hsize_t count[2]  = { 1, static_cast<hsize_t>(n_samples) };
-                    if (H5Sselect_hyperslab(wfsp, H5S_SELECT_SET, offset,
-                                            nullptr, count, nullptr) < 0) {
-                        Abort("HDF5 observed: weight hyperslab select failed on "
-                              + ctx);
-                    }
-                    hsize_t mdims[1] = { static_cast<hsize_t>(n_samples) };
-                    H5Id msp(H5Screate_simple(1, mdims, nullptr), H5Id::Space);
-                    if (H5Dread(wds, H5T_NATIVE_FLOAT, msp, wfsp, H5P_DEFAULT,
-                                res.weight.data()) < 0) {
-                        Abort("HDF5 observed: weight hyperslab read failure on "
-                              + ctx);
-                    }
-                }
-            }
-        }
-    }
-    return out;
+    RefuseNonObservationFile(file, path);
+    return ReadOwnedChannelsV4(file, path, requests, shot_id);
 }
 
 }  // namespace SEM

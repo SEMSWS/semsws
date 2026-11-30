@@ -1,0 +1,27 @@
+# PREM below the Moho, CRUST1.0 above it.
+#
+# The two crustal bands say so themselves. Everything else is unchanged, and
+# the interfaces are where the mesh put them either way -- what changes is what
+# is evaluated between them.
+#
+# `crust1` is a name, the way `prem` is: scripts/fetch_crust1.sh puts the model
+# under `data/`, so nothing here says where it is. Run it once first; the model
+# is not shipped. A path in `model:` still works for a copy kept somewhere else.
+#
+# Pair this with `mesh.cubed_sphere.moho: crust1` to put the Moho on the
+# crustal model's own surface as well. Without that the band boundary stays on
+# the sphere and the crust is mapped into it; with it the two agree and the
+# mapping is the identity.
+
+attributes:
+  1:  {mode: radial_1d, model: prem}   # inner_core
+  3:  {mode: radial_1d, model: prem}   # d_double_prime
+  4:  {mode: radial_1d, model: prem}   # lower_mantle
+  5:  {mode: radial_1d, model: prem}   # lower_mantle_771
+  6:  {mode: radial_1d, model: prem}   # transition_670_600
+  7:  {mode: radial_1d, model: prem}   # transition_600_400
+  8:  {mode: radial_1d, model: prem}   # transition_400_220
+  9:  {mode: radial_1d, model: prem}   # lvz_220_80
+  10: {mode: radial_1d, model: prem}   # lid_80_moho
+  11: {mode: crust1}                   # lower_crust
+  12: {mode: crust1}                   # upper_crust

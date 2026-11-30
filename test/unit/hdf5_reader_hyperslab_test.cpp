@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // hdf5_reader_hyperslab_test — ReadOwnedChannels verify exact bytes.
 
 #include "srcrecv/HDF5ObservedReader.hpp"
@@ -13,13 +14,7 @@ using sem_test::MakeTempH5Path;
 using sem_test::PathGuard;
 using sem_test::WriteFixture;
 
-#define REQUIRE(expr) do { \
-    if (!(expr)) { \
-        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
-        std::exit(1); \
-    } \
-} while (0)
-
+#include "Require.hpp"
 int main() {
     const int N = 16;
     auto spec = MakeBasic2DSpec(N);
@@ -79,7 +74,7 @@ int main() {
         REQUIRE(static_cast<int>(r[0].weight.size()) == N);
         for (int i = 0; i < N; ++i) {
             REQUIRE(r[0].data[i] == 7.0f + 0.125f * i);
-            REQUIRE(r[0].weight[i] == 0.25f + 0.1f * i);
+            REQUIRE(r[0].weight[i] == 0.25f + 0.0625f * i);
         }
     }
 
@@ -101,12 +96,12 @@ int main() {
         for (int i = 0; i < N; ++i) REQUIRE(r[2].data[i] == 200.0f + i);
     }
 
-    // want_weight=true but no weight_<channel> dataset -> has_weight=false.
+    // want_weight=true but the key has no weight dataset -> has_weight=false.
     {
         HDF5ObservedReader::OwnedChannelRequest req;
         req.receiver_name = "R0001";
-        req.type = ReceiverType::Pressure;
-        req.component = -1;
+        req.type = ReceiverType::Velocity;
+        req.component = 0;
         req.want_weight = true;
         auto r = HDF5ObservedReader::ReadOwnedChannels(path, {req});
         REQUIRE(r.size() == 1);

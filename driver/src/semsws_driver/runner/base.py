@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Runner Protocol and shared types."""
 
 from __future__ import annotations

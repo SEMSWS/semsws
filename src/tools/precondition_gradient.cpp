@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file precondition_gradient.cpp
  * @brief Precondition gradient with pseudo-Hessian diagonal approximation
@@ -10,6 +11,19 @@
  * retains the gradient's scale modulated by the relative Hessian pattern.
  * delta is a water-level fraction (default 1e-2) preventing division by zero.
  *
+ * The water level is delta times a reference, max|H| by default. With
+ * `--reference percentile --percentile P` the reference is the P-th
+ * percentile of |H| over the unfrozen values instead:
+ *   g_prec = g / (|H| / H_P + delta)
+ * max|H| sits at the sources and receivers, where the pseudo-Hessian is
+ * singular, and can be nine orders above |H| a few kilometres down. A water
+ * level measured from it is then larger than H everywhere but next to the
+ * acquisition, and the division is by a constant: the depth decay of the
+ * gradient goes through untouched. Measured from the bulk of the
+ * distribution, the level sits where H is, and the deep part is scaled up
+ * by up to 1/delta. The output's overall scale changes with the reference;
+ * the driver's step length is set from the direction's own size.
+ *
  * Usage:
  *   mpirun -np N precondition_gradient \
  *       --config sim.yaml \
@@ -17,11 +31,17 @@
  *       --hessian hessian_vp_smooth.bp \
  *       --output precond_vp.bp \
  *       --delta 1e-2 \
- *       --mask-attr 1 \
+ *       --reference percentile --percentile 50 \
+ *       --freeze-attr 1 \
  *       --device cuda
  */
 
-#include "io/ADIOS2IO.hpp"
+#include "material/AttributeMask.hpp"
+#include "ToolArgs.hpp"
+#include "ToolField.hpp"
+#include "ToolMain.hpp"
+#include "common/FieldPercentile.hpp"
+#include "material/ADIOS2IO.hpp"
 #include "material/MaterialField.hpp"
 #include "config/YamlConfig.hpp"
 #include "config/ConfigLoaders.hpp"
@@ -32,47 +52,70 @@
 #include <cstdlib>
 #include <sstream>
 #include <set>
+#include <vector>
 
 using namespace SEM;
 using namespace mfem;
 
-int main(int argc, char* argv[]) {
+static int Main(int argc, char* argv[]) {
     Mpi::Init(argc, argv);
-    Hypre::Init();
 
     std::string config_file, gradient_file, hessian_file, output_file;
     std::string device_str = "cpu";
     real_t delta = 1e-2;
-    std::vector<int> mask_attrs;
+    std::string reference = "max";
+    real_t percentile = 50.0;
+    Freeze freeze;
 
-    for (int i = 1; i < argc; i++) {
-        std::string arg = argv[i];
-        if (arg == "--config" && i + 1 < argc) config_file = argv[++i];
-        else if (arg == "--gradient" && i + 1 < argc) gradient_file = argv[++i];
-        else if (arg == "--hessian" && i + 1 < argc) hessian_file = argv[++i];
-        else if (arg == "--output" && i + 1 < argc) output_file = argv[++i];
-        else if (arg == "--delta" && i + 1 < argc) delta = std::atof(argv[++i]);
-        else if (arg == "--device" && i + 1 < argc) device_str = argv[++i];
-        else if (arg == "--mask-attr" && i + 1 < argc) {
-            std::string val = argv[++i];
-            std::istringstream ss(val);
-            std::string token;
-            while (std::getline(ss, token, ',')) {
-                mask_attrs.push_back(std::stoi(token));
-            }
-        }
-    }
+    ToolArgs args("precondition_gradient", argc, argv);
+    args.Usage(
+        "Usage: precondition_gradient \\\n"
+        "  --gradient G.bp --hessian H.bp --output O.bp\n"
+        "  [--config sim.yaml]  (required for --freeze-attr)\n"
+        "  [--delta DELTA]      (water-level fraction, > 0, default 1e-2)\n"
+        "  [--reference max|percentile]  (what DELTA is a fraction of:\n"
+        "                        max|H|, the default, or a percentile of |H|)\n"
+        "  [--percentile P]     (with --reference percentile; 0 < P <= 100,\n"
+        "                        default 50)\n"
+        "  [--freeze-attr 1,2]  (elements of these attributes: zero in the\n"
+        "                        output and left out of max|H|)\n"
+        "  [--device cpu|cuda]  (default: cpu)\n");
+    args.Add({"--config"}, config_file);
+    args.Add({"--gradient"}, gradient_file);
+    args.Add({"--hessian"}, hessian_file);
+    args.Add({"--output"}, output_file);
+    args.Add({"--delta"}, delta);
+    args.Add({"--device"}, device_str);
+    args.Add({"--reference"}, reference);
+    args.Add({"--percentile"}, percentile);
+    args.Add({"--freeze-attr"}, freeze.Attrs());
+    if (!args.Parse()) { return args.ExitCode(); }
 
     if (gradient_file.empty() || hessian_file.empty() || output_file.empty()) {
-        if (Mpi::Root()) {
-            std::cerr << "Usage: precondition_gradient \\\n"
-                      << "  --gradient G.bp --hessian H.bp --output O.bp\n"
-                      << "  [--config sim.yaml]  (required for --mask-attr)\n"
-                      << "  [--delta DELTA]      (water-level fraction, default 1e-2)\n"
-                      << "  [--mask-attr 1,2]    (zero gradient for these mesh attributes)\n"
-                      << "  [--device cpu|cuda]  (default: cpu)\n";
-        }
-        return 1;
+        return args.Fail("--gradient, --hessian and --output are required");
+    }
+    if (freeze.Any() && config_file.empty()) {
+        return args.Fail("--freeze-attr requires --config");
+    }
+
+    if (reference != "max" && reference != "percentile") {
+        return args.Fail("unknown --reference '" + reference
+                         + "' (max | percentile)");
+    }
+    // Nought divides by zero wherever H is zero -- every frozen element --
+    // and a negative level flips the sign of the gradient where |H| is below
+    // it.
+    if (!(delta > 0.0)) {
+        return args.Fail("--delta is a water level and has to be positive");
+    }
+    if (reference == "max" && args.Given("--percentile")) {
+        return args.Fail("--percentile is the reference of --reference "
+                         "percentile; with --reference max it would be "
+                         "ignored");
+    }
+    if (reference == "percentile" && !(percentile > 0.0 && percentile <= 100.0)) {
+        return args.Fail("--percentile must be in (0, 100], got "
+                         + std::to_string(percentile));
     }
 
     Device device(device_str);
@@ -89,80 +132,72 @@ int main(int argc, char* argv[]) {
     }
     MaterialField hessian = LoadFieldBP(hessian_file, "data", comm);
 
-    MFEM_VERIFY(gradient.Data().Size() == hessian.Data().Size(),
-        "Gradient size (" << gradient.Data().Size()
-        << ") != Hessian size (" << hessian.Data().Size() << ")");
+    RequireSameSize(hessian.Data().Size(), gradient.Data().Size(),
+                    "Hessian " + hessian_file, "gradient " + gradient_file);
 
-    // Mask elements belonging to specified mesh attributes
-    // Zero GLL data directly in MaterialField
-    if (!mask_attrs.empty()) {
-        MFEM_VERIFY(!config_file.empty(),
-            "--mask-attr requires --config to load mesh");
-
-        YamlConfig config(config_file);
-        MFEM_VERIFY(config.IsValid(),
-            "Config error: " << config.GetValidationError());
-
-        std::unique_ptr<ParMesh> pmesh(LoadParMesh(config, comm));
-
-        const int ne = pmesh->GetNE();
-        MFEM_VERIFY(ne == gradient.NumElements(),
-            "Mesh elements (" << ne << ") != field elements ("
-            << gradient.NumElements() << ")");
-
-        std::set<int> attr_set(mask_attrs.begin(), mask_attrs.end());
-        const int gll_per_elem = gradient.NumGLLx() * gradient.NumGLLy();
-        real_t* g_ptr = gradient.Data().HostReadWrite();
-        real_t* h_ptr = hessian.Data().HostReadWrite();
-
-        int masked_elems = 0;
-        for (int e = 0; e < ne; e++) {
-            if (attr_set.count(pmesh->GetAttribute(e))) {
-                const int offset = e * gll_per_elem;
-                for (int k = 0; k < gll_per_elem; k++) {
-                    g_ptr[offset + k] = 0.0;
-                    h_ptr[offset + k] = 0.0;
-                }
-                masked_elems++;
-            }
-        }
-
-        if (Mpi::Root()) {
-            std::cout << "Mask attributes: ";
-            for (int a : mask_attrs) std::cout << a << " ";
-            std::cout << "(" << masked_elems << " elements, "
-                      << masked_elems * gll_per_elem << " GLL points masked)"
-                      << std::endl;
-        }
+    // Frozen elements: zero in the gradient and in the Hessian, element by
+    // element, before max|H| is taken -- so they neither appear in the output
+    // nor set the water level for the rest.
+    if (freeze.Any()) {
+        SemSpace space = LoadToolSpace(config_file, comm);
+        if (!freeze.Setup(*space.fes, "precondition_gradient")) { return 1; }
+        freeze.Zero(gradient.Data());
+        freeze.Zero(hessian.Data());
     }
 
     const int total_size = gradient.Data().Size();
 
-    // Compute max(|H|) across all MPI ranks (after masking)
-    // Use HostRead for the reduction — small scalar result via MPI
+    // max(|H|) across all MPI ranks (after masking)
     const real_t* h_host = hessian.Data().HostRead();
-    real_t local_max = 0.0;
-    for (int i = 0; i < total_size; i++) {
-        local_max = std::max(local_max, std::abs(h_host[i]));
-    }
-    real_t global_max = 0.0;
-    MPI_Allreduce(&local_max, &global_max, 1, MPI_DOUBLE, MPI_MAX, comm);
+    const real_t global_max = GlobalMaxAbs(h_host, total_size, comm,
+                                           "Hessian " + hessian_file);
 
     if (Mpi::Root()) {
         std::cout << "  max(|H|) = " << global_max
                   << ", delta (threshold) = " << delta << std::endl;
     }
 
-    MFEM_VERIFY(global_max > 0.0,
-        "Hessian is zero everywhere — cannot precondition. "
-        "Check that the adjoint simulation produced valid Hessian output.");
+    // Said after the mask, so it has to name the mask: zeroing every attribute
+    // the field has leaves nothing behind, and blaming the adjoint run for
+    // that sends the reader to the wrong place.
+    SEM_CONFIG_REQUIRE(global_max > 0.0,
+        "Hessian is zero everywhere — cannot precondition. The adjoint "
+        "simulation wrote no Hessian, or --freeze-attr covered every attribute "
+        "the field has, or -- in a single-precision build -- it was computed "
+        "and then underflowed: the pseudo-Hessian is a sum of squares of the "
+        "forward field, so a field around 1e-25 squares to 1e-50 and a float "
+        "holds nothing below 1e-45. A test problem with a weak source reaches "
+        "that; a survey with real amplitudes does not.");
+
+    // The reference the water level is a fraction of: max|H|, or a
+    // percentile of |H| over the unfrozen values (frozen ones are zero by now
+    // and would pull it down).
+    real_t href = global_max;
+    if (reference == "percentile") {
+        std::vector<real_t> active;
+        active.reserve(total_size);
+        for (int i = 0; i < total_size; i++) {
+            if (!freeze.Any() || !freeze.Frozen(i)) { active.push_back(h_host[i]); }
+        }
+        href = PercentileOfAbs(active.data(), static_cast<int>(active.size()),
+                               percentile, comm);
+        SEM_CONFIG_REQUIRE(href > 0.0,
+            "the " << percentile << "th percentile of "
+            "|H| over the unfrozen values is 0 -- more than that share of the "
+            "Hessian is zero. Take a higher percentile.");
+        if (Mpi::Root()) {
+            std::cout << "  reference: " << percentile << "th percentile of |H| = "
+                      << href << " (max|H| / reference = " << global_max / href
+                      << ")" << std::endl;
+        }
+    }
 
     // Water-level preconditioning with normalized Hessian:
-    //   g_prec = g / (|H| / max(|H|) + delta)
-    // Normalizing H keeps the output on the same scale as g,
+    //   g_prec = g / (|H| / href + delta)
+    // With href = max|H| this keeps the output on the same scale as g,
     // modulated by the relative Hessian pattern.
     {
-        const real_t inv_hmax = 1.0 / global_max;
+        const real_t inv_hmax = 1.0 / href;
         const real_t d = delta;
         real_t* g_data = gradient.Data().ReadWrite();
         const real_t* h_data = hessian.Data().Read();
@@ -172,8 +207,9 @@ int main(int argc, char* argv[]) {
     }
 
     if (Mpi::Root()) {
-        std::cout << "  Hessian normalized by max(|H|) = "
-                  << global_max << std::endl;
+        std::cout << "  Hessian normalized by "
+                  << (reference == "max" ? "max(|H|)" : "the percentile") << " = "
+                  << href << std::endl;
         std::cout << "  Water-level delta = " << delta << std::endl;
         std::cout << "  Max amplification at H=0: 1/delta = "
                   << 1.0 / delta << std::endl;
@@ -182,11 +218,16 @@ int main(int argc, char* argv[]) {
     if (Mpi::Root()) {
         std::cout << "Saving: " << output_file << std::endl;
     }
-    SaveFieldBP(output_file, "data", gradient, gradient_file, comm);
+    SaveFieldLikeBP(output_file, "data", gradient, gradient_file,
+                    comm, ReadFieldQuantityBP(gradient_file, comm));
 
     if (Mpi::Root()) {
         std::cout << "Done." << std::endl;
     }
 
     return 0;
+}
+
+int main(int argc, char* argv[]) {
+    return SEM::RunToolMain(argc, argv, Main);
 }

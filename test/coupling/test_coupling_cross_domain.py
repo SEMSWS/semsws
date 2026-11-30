@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Phase 3a direct physics check: the interface Apply* path actually carries
 energy between the two sub-simulations.
@@ -25,6 +26,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from mesher_probe import fluid_over_solid
+from conftest import sim_timeout  # noqa: E402
+
 
 TEST_DIR        = Path(__file__).parent
 GENERATE_SCRIPT = TEST_DIR / "generate_probe_mesh.py"
@@ -45,26 +49,8 @@ NT    = 1200
 
 
 @pytest.fixture(scope="module")
-def probe_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "coupling_probe_facade",   # CMake build dir
-        build_dir / "bin" / "coupling_probe_facade",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"coupling_probe_facade not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
-
-
-@pytest.fixture(scope="module")
-def gmsh_available() -> None:
-    try:
-        import gmsh  # noqa: F401
-    except ImportError:
-        pytest.skip("gmsh python module not installed")
+def probe_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "coupling_probe_facade")
 
 
 def _write_yaml(yaml_path: Path, mesh_name: str) -> None:
@@ -103,7 +89,7 @@ def _write_yaml(yaml_path: Path, mesh_name: str) -> None:
             sides: []
             thickness: 0.0
             alpha: 0.0
-          dirichlet: [11, 12, 13]
+          dirichlet: [outer]
         sources:
           list:
             - id: 1
@@ -140,7 +126,7 @@ def _run(exe: Path, yaml_file: Path, np_procs: int, mpi_cmd: str,
     else:
         cmd = [mpi_cmd, "-np", str(np_procs), str(exe),
                "--config", str(yaml_file), "--dim", "3", "--run", *extra]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(300),
                           cwd=yaml_file.parent)
     assert proc.returncode == 0, (
         f"probe exited {proc.returncode} (coupling={'on' if enable_coupling else 'off'})"
@@ -158,19 +144,15 @@ def _load_pressure_trace(outdir: Path) -> np.ndarray:
 
 
 @pytest.fixture(scope="module")
-def cross_domain_runs(tmp_path_factory, probe_exe, gmsh_available, mpi_cmd, request):
+def cross_domain_runs(tmp_path_factory, probe_exe, build_dir, mpi_cmd, request):
     np_procs = int(request.config.getoption("--np"))
     keep = bool(request.config.getoption("--keep-results"))
     work = tmp_path_factory.mktemp("coupling_cross_domain")
 
-    mesh_file = work / "probe.msh"
-    subprocess.run(
-        ["python3", str(GENERATE_SCRIPT),
-         "--output", str(mesh_file),
-         "--lx", str(LX), "--ly", str(LY), "--lz", str(LZ),
-         "--nx", "6", "--ny", "3", "--nz-half", "4"],
-        check=True, capture_output=True, text=True,
-    )
+    mesh_file = fluid_over_solid(build_dir, work, "coupling_cross_d",
+                            lx=LX, ly=LY, lz=LZ,
+                            nx=6, ny=3,
+                            nz_half=4)
 
     # Two runs sharing the same YAML; only the probe flag differs.
     run_on  = work / "run_on"

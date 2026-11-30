@@ -1,0 +1,79 @@
+name: semsws vs SPECFEM3D_GLOBE regional
+simulation:
+  dimension: 3
+  order: 4
+  dt: 0.1
+  steps: 2400
+  cfl_factor: 0.3
+  directory: ./results
+  log_interval: 500
+mesh:
+  type: external
+  file: chunk.mesh
+  model: prem
+  ellipticity: false
+  max_freq: 0.1
+  ppw: 5.0
+material:
+  type: anisotropic_elastic
+  parameterization: azimuthal
+  format: constant
+  a: 211200000000.0
+  c: 204864000000.0
+  f: 70867500000.0
+  l: 66825000000.0
+  n: 68829750000.0
+  bc: 4224000000.0
+  bs: -2112000000.0
+  gc: 2673000000.0
+  gs: 2004750000.0
+  ec: 1056000000.0
+  rho: 3300.0
+boundary: {}
+device:
+  type: cpu
+sources:
+  list:
+  - type: moment_tensor
+    latitude: 38.3
+    longitude: 141.3
+    depth: 30000.0
+    moment_tensor:
+      Mrr: 3.0e+17
+      Mtt: -5.0e+17
+      Mpp: 2.0e+17
+      Mrt: 4.0e+17
+      Mrp: -6.0e+17
+      Mtp: 7.0e+17
+    wavelet:
+      type: external
+      file: stf.txt
+receivers:
+  output:
+    formats:
+    - hdf5
+    filename: seis
+    frame: zne
+  type:
+  - DISP
+  list:
+  - name: S01
+    latitude: 40.0
+    longitude: 141.3
+    depth: 0.0
+  - name: S02
+    latitude: 38.3
+    longitude: 144.0
+    depth: 0.0
+  - name: S03
+    latitude: 35.5
+    longitude: 140.0
+    depth: 0.0
+  - name: S04
+    latitude: 39.5
+    longitude: 138.5
+    depth: 0.0
+  - name: S05
+    latitude: 41.0
+    longitude: 143.5
+    depth: 0.0

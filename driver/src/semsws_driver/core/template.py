@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Per-shot YAML rendering from the user template.
 
 Deep-copies the user template, redirects sources/receivers at the bundled
@@ -17,6 +18,10 @@ import yaml
 from .layout import Layout
 from .run_config import RunConfig
 
+#: libyaml's dumper where PyYAML was built with it: a config is written per
+#: shot per pass, and the pure-Python one is ~10x slower at the same output.
+_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
 
 def load_template(path: Path) -> dict:
     """Load and return the user template as a YAML dict.
@@ -34,6 +39,12 @@ def load_template(path: Path) -> dict:
     return data
 
 
+def dimension(template: dict) -> int:
+    """The mesh dimension, from `simulation.dimension` (2 when left out). One
+    reader of it, so nothing that asks can be told another."""
+    return int((template.get("simulation") or {}).get("dimension", 2))
+
+
 def extract_run_config(template: dict) -> RunConfig:
     """Pull `run:` out of the loaded template and parse into a RunConfig."""
     if "run" not in template:
@@ -41,17 +52,16 @@ def extract_run_config(template: dict) -> RunConfig:
     return RunConfig.from_dict(dict(template["run"]))
 
 
-def render_shot_yaml(
+def shot_config(
     *,
     template: dict,
     shot_id: int,
     inputs_h5: Path,
-    out_path: Path,
     mesh_override: Optional[dict] = None,
     material_override: Optional[dict] = None,
     output_directory: Optional[Path] = None,
-) -> Path:
-    """Materialise one shot's config.yaml from the template.
+) -> dict:
+    """One shot's config, from the template.
 
     `inputs_h5` is the path the SEMSWS process will see (typically a
     relative path from the shot's workdir to `<workdir>/inputs/observations.h5`,
@@ -63,21 +73,36 @@ def render_shot_yaml(
     """
     cfg = copy.deepcopy(template)
 
-    # Strip driver-only keys before SEMSWS sees the YAML.
+    # Strip driver-only keys before SEMSWS sees the YAML (`description` is the
+    # campaign's own note; the solver warns on a root key it does not know).
     cfg.pop("run", None)
+    cfg.pop("description", None)
 
     # Source / receiver inputs come from the bundled HDF5.
     inputs_str = str(inputs_h5)
+    user_src = template.get("sources") or {}
     cfg["sources"] = {
         "file": inputs_str,
         "shot_id": int(shot_id),
     }
+    # The observation file holds every position, placed: a datum is the
+    # description's, never the run's.
+    for key in ("relative_to",):
+        if isinstance(user_src, dict) and key in user_src:
+            raise ValueError(f"sources.{key}: the observation file holds the positions, "
+                             "placed; state the datum in the description it is built from")
     rcv = {}
     # Preserve user's `receivers.type` if present; receivers geometry comes
     # from sources.file (same HDF5 bundle) automatically.
     user_rcv = template.get("receivers") or {}
     if isinstance(user_rcv, dict) and "type" in user_rcv:
         rcv["type"] = user_rcv["type"]
+    # Datums, depths and fibres are the description's: the observation file
+    # holds them placed.
+    for key in ("relative_to", "depth_below", "das"):
+        if isinstance(user_rcv, dict) and key in user_rcv:
+            raise ValueError(f"receivers.{key}: the observation file holds the receivers, "
+                             "placed; describe them there (semsws_driver.io.observation)")
     rcv["output"] = {
         "formats": ["hdf5"],
         "filename": "seismograms",
@@ -94,11 +119,20 @@ def render_shot_yaml(
     if output_directory is not None:
         sim = cfg.setdefault("simulation", {})
         sim.setdefault("directory", str(output_directory))
+    return cfg
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w") as f:
-        yaml.safe_dump(cfg, f, sort_keys=False, default_flow_style=False)
-    return out_path
+
+def write_config(path: Path, cfg: dict) -> Path:
+    """A config to `path`, its keys in the order they are in."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.dump(cfg, Dumper=_DUMPER, sort_keys=False,
+                              default_flow_style=False))
+    return path
+
+
+def render_shot_yaml(*, out_path: Path, **kw) -> Path:
+    """`shot_config` to `out_path`."""
+    return write_config(out_path, shot_config(**kw))
 
 
 def render_all_shots(

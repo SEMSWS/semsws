@@ -1,0 +1,104 @@
+name: Whole Earth with a tomographic model in one band
+#
+# Example 2 with one idealisation removed: the Earth is no longer the same in
+# every direction. Attribute 9, PREM's low-velocity zone, is read from a table
+# of velocities on longitude, latitude and depth -- the ordinary form a
+# tomographic model is published in -- while every other band stays on PREM.
+#
+# The model here is PREM's own low-velocity zone with a synthetic slow blob
+# added, because a file holding unaltered PREM would be waveform-identical to
+# the `mode: radial_1d` line it replaces and would demonstrate nothing. The
+# blob is -5% in vp and vs at 35 N, 145 E, falling off over 30 degrees, so the
+# paths from the Tohoku source to MAJO and INCN cross it and the paths to PAB
+# and SUR do not. Read the top of models/lvz_220_80_slow.txt: the file says
+# what is PREM's and what is invented, and make_lvz_anomaly.py beside it
+# regenerates both halves.
+#
+# Nothing about the file's shape is stated here. Which columns it has, whether
+# its vertical is depth or radius, whether its latitudes are geographic or
+# geocentric and where its levels lie are all in its own header, so the config
+# names the file and stops. That is the whole of the difference at this end:
+#
+#     9: {mode: radial_1d, model: prem}
+#     9: {mode: geographic_grid, model: models/lvz_220_80_slow.txt}
+#
+#   sphere_mesh --config 5_geographic_model.mesh.yaml
+#   mpirun -np 4 semsws --config 5_geographic_model.yaml
+
+simulation:
+  dimension: 3
+  order: 4
+  dt: 0.06
+  steps: 60000
+  cfl_factor: 0.3
+  directory: ./geographic_model
+  log_interval: 10000
+  summary_file: summary.txt
+
+mesh:
+  type: cubed_sphere
+  file: 5_geographic_model.mesh
+  max_freq: 0.004
+  ppw: 5.0
+material:
+  type: coupled
+  fluid:
+    attributes: [2]
+    type: isotropic_acoustic
+    format: by_attribute_mixed
+    file: materials/prem_fluid.yaml
+  solid:
+    attributes: [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    type: isotropic_elastic
+    # One line per band, and the grid is on one of them. A whole-material
+    # `format: geographic_grid` exists for a model that spans everything, but a
+    # published model almost never does: it covers the upper mantle and stops,
+    # and the bands outside it still have to come from somewhere. Per band is
+    # the honest spelling of that.
+    format: by_attribute_mixed
+    file: materials/prem_geographic_solid.yaml
+    attenuation:
+      # As example 2. It has a consequence for the model file: a band that
+      # attenuates has to be told its Q, and a grid band is told by its file,
+      # so models/lvz_220_80_slow.txt carries qkappa and qmu columns. Without
+      # them the run stops at load naming the band. The paths are not
+      # interchangeable -- PREM's Q is per layer, and a file that spans the
+      # layer has no more excuse for leaving it out than for leaving out rho.
+      enabled: true
+      f0: 0.004
+      n_units: 3
+
+boundary: {}
+
+sources:
+  list:
+  - type: moment_tensor
+    # 2011 Tohoku, from the Global CMT catalogue, as in example 2. Keeping the
+    # source is the point: run this and example 2 and difference the traces,
+    # and what is left is the blob.
+    latitude: 37.52
+    longitude: 143.05
+    depth: 20000.0
+    moment_tensor: {Mrr: 1.73e22, Mtt: -2.81e21, Mpp: -1.45e22,
+                    Mrt: 2.12e22, Mrp: 4.55e22, Mtp: -6.57e21}
+    wavelet: {type: ricker, frequency: 0.002, delay: 600.0, amplitude: 1.0}
+
+receivers:
+  output:
+    formats: [ascii]
+    frame: zne
+    filename: seismograms
+  type: [DISP]
+  list:
+  # The first two are inside the blob and the last two are a hemisphere away
+  # from it, which is what makes the difference against example 2 readable
+  # rather than merely present.
+  - {name: MAJO, latitude:  36.55, longitude:  138.20, depth: 0.0}
+  - {name: INCN, latitude:  37.48, longitude:  126.62, depth: 0.0}
+  - {name: COLA, latitude:  64.87, longitude: -147.86, depth: 0.0}
+  - {name: KIP,  latitude:  21.42, longitude: -158.01, depth: 0.0}
+  - {name: PAB,  latitude:  39.55, longitude:   -4.35, depth: 0.0}
+  - {name: SUR,  latitude: -32.38, longitude:   20.81, depth: 0.0}
+
+device:
+  type: cpu

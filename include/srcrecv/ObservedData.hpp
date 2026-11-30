@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ObservedData.hpp — observed-trace storage for FWI. One ObservedReceiver per
 // (physical receiver × channel); its data matrix holds the ncomp vector
 // components as columns, mirroring synthetic ReceiverData for natural 1:1
@@ -16,10 +17,16 @@
 
 #include <mfem.hpp>
 #include <mpi.h>
+#include <memory>
+#include <optional>
+#include <set>
 #include <string>
 #include <vector>
 #include "common/Types.hpp"
+#include "srcrecv/DasFibre.hpp"
+#include "srcrecv/ObservedTypes.hpp"
 #include "config/YamlConfig.hpp"
+#include "util/SurfaceProjector.hpp"
 
 namespace SEM {
 
@@ -38,7 +45,11 @@ class ReceiverArray;  // forward declaration
  * columns of `data` and `weight`: access via `data(t, c)`.
  */
 struct ObservedReceiver {
-    std::string name;           // "<receiver>/<channel>"  (no _cN suffix)
+    /// What the station was asked to sit above its boundary, if the run
+    /// that wrote this bundle placed it against one. Absent otherwise, and
+    /// then no datum can be applied to this bundle.
+    real_t height_above_boundary = 0.0;
+    bool   has_height_above_boundary = false;
     Vector position;
     ReceiverType type;
     int ncomp;                  // 1 scalar, space_dim for vector channels
@@ -48,10 +59,31 @@ struct ObservedReceiver {
     DenseMatrix data;           // [nt x ncomp] — only allocated on the owning rank
     DenseMatrix weight;         // [nt x ncomp] — only allocated on the owning rank
     bool has_weight;
+    /// The weight's columns are Z, N, E rather than x, y, z: the bundle is in
+    /// frame zne and its weight differs between the three. `zne_frame` holds
+    /// the station's up, north, east as rows in x/y/z; the misfit rotates the
+    /// residual into them, weights it there and rotates back
+    /// (ApplyWeight, TraceMisfit.hpp). Off for every other channel.
+    bool weight_in_zne = false;
+    double zne_frame[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
     bool is_local;              // set true after FetchOwnedData on owning rank
 
-    // Back-reference to source HDF5 for hyperslab fetch.
-    std::string source_receiver;  // group name inside HDF5 (e.g. "R0001")
+    /// A DAS channel's gauge and operator, as the bundle states them; null
+    /// for a station. Every rank holds it: every rank locates the gauge.
+    std::shared_ptr<const DasChannel> das;
+
+    /// The identity: the HDF5 group name (e.g. "R0001"), which is also the name
+    /// the matching ReceiverData carries. Used for the hyperslab fetch and for
+    /// pairing observed with synthetic. There is deliberately no second
+    /// name-like field — a display string is built where a message needs one.
+    std::string source_receiver;
+
+    /// "<group>/<channel>", for diagnostics. Derived, never stored: a stored
+    /// copy was one more thing to keep in step, and it was being broadcast to
+    /// every rank for the sake of error messages.
+    std::string Describe() const {
+        return source_receiver + "/" + ObservedChannelName(type);
+    }
 };
 
 /**
@@ -76,20 +108,71 @@ public:
      * @brief Phase 3: each rank reads only its owned slabs from HDF5.
      *
      * Uses is_local flags set by ReceiverArray::Setup(). Non-owning ranks keep
-     * their matrices empty. This replaces the MPI_Send/Recv distribution used
-     * by the old SU path — every rank opens the HDF5 file independently.
+     * their matrices empty. Every rank opens the HDF5 file independently.
      */
     void FetchOwnedData(const ReceiverArray& receivers, MPI_Comm comm);
 
     /**
      * @brief Phase 4: per-rank align to simulation grid.
      *
-     * If observed dt/nt match the simulation grid (within 1e-12 on dt and
-     * exact on nt), this is a no-op. Otherwise the trace is auto-resampled
-     * onto (sim_nt, sim_dt) via Lanczos (a=8); rank 0 emits a single WARN
-     * line. Aborts if observed t-window does not cover simulation t-window.
+     * Sample s of a simulated trace is at sim_t0 + s * sim_dt, of an observed
+     * one at the bundle's @t0 + s * @dt. If the two grids are the same (dt
+     * within 1e-12, t0 within 1e-6 of a sample, nt exactly), this is a no-op.
+     * Otherwise the trace is auto-resampled onto the simulation's via Lanczos
+     * (a=8); rank 0 emits a single WARN line. Aborts if the observed time
+     * window does not cover the simulation's, naming both.
      */
-    void AlignToSimulation(int sim_nt, real_t sim_dt);
+    void AlignToSimulation(int sim_nt, real_t sim_dt, real_t sim_t0);
+
+    /// Why the loaded record cannot be put on that time axis -- a resample can
+    /// fill neither a missing head nor a missing tail -- or "".
+    std::string UncoveredWindow(int sim_nt, real_t sim_dt, real_t sim_t0) const;
+
+    /**
+     * @brief Read the loaded positions against a boundary, once, in place.
+     *
+     * The bundle gives a position per station and says nothing about what its
+     * vertical component is measured from. A bundle SEMSWS wrote holds
+     * coordinates -- the receiver array records where a station was finally
+     * placed -- but one built from field metadata may hold a nominal depth
+     * instead: on the surface, 8 m under it, on the seabed. Only the config can
+     * say which, and `receivers.relative_to` is where it does.
+     *
+     * Applied here rather than at each place a position is read, because there
+     * are several and they are not one call chain: the recording array is built
+     * from these positions and so, separately, are the adjoint sources injected
+     * back at them; one set of positions keeps the two together.
+     *
+     * A no-op unless a datum was named, so a bundle read as coordinates, which
+     * is every bundle until a config says otherwise, is untouched. A DAS
+     * channel is never moved: its gauge points are the operator the data were
+     * recorded with, read as written as a fibre's `file` is.
+     *
+     * `depth_below` is `receivers.depth_below`: when given, every station sits
+     * that far below the datum whatever the bundle records, as the recording
+     * stations do (`TakeDepthBelow`), and a bundle with no offset is placed.
+     *
+     * Collective: one `SurfaceProjector::ProjectAll` reduction for all of them.
+     */
+    void PlaceOn(const VerticalReference& datum, mfem::ParMesh& mesh,
+                 Ray ray = Ray::LastAxis,
+                 const std::optional<real_t>& depth_below = std::nullopt);
+
+    /**
+     * @brief Drop every channel whose type is not in `keep`, before anything
+     * is placed or fetched.
+     *
+     * A coupled inversion splits one bundle between its two sides: the
+     * pressure channels are recorded in the fluid and the motion channels in
+     * the solid, at stations that may sit a few metres apart across the
+     * seafloor. Each side builds its receivers from its own copy, so a station
+     * of the other side is never handed to a submesh that cannot hold it --
+     * where it would be dropped, and an inversion that dropped a station
+     * refuses to run. Call after Load and before PlaceOn / FetchOwnedData;
+     * the catalog is identical on every rank, so every rank keeps the same
+     * entries.
+     */
+    void KeepTypes(const std::set<ReceiverType>& keep);
 
     int NumReceivers() const { return static_cast<int>(receivers_.size()); }
     int NumSamples() const { return num_samples_; }

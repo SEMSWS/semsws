@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Self-roundtrip HDF5 consistency test (Stage 5).
 
@@ -8,7 +9,7 @@ waveforms.
 Pipeline per case:
   (a) Run simulation with inline YAML source / receivers
         → write ASCII traces + per-shot HDF5 (`seis_<id>.h5` containing
-          `/shots/0000/sources/...` + `/shots/0000/receivers/...`)
+          `/shots/<id>/sources/...`, the placed receivers and their records)
   (b) Run simulation with the **same HDF5 as input** for both `sources:`
       and `receivers:` (format: hdf5, shot_id: 0)
         → write ASCII traces
@@ -36,6 +37,8 @@ TEST_ROOT = Path(__file__).parent.parent
 SCRIPTS_DIR = TEST_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 from compare_waveforms import read_sem_ascii  # noqa: E402
+sys.path.insert(0, str(TEST_ROOT))
+from conftest import sim_timeout  # noqa: E402
 
 CASES = [
     ("2D/elastic", TEST_ROOT / "waveform" / "2D" / "elastic" / "config.yaml"),
@@ -47,7 +50,14 @@ SHORT_STEPS = 500
 
 
 def _run(executable: Path, np_procs: int, config: Path,
-         mpi_cmd: str, cwd: Path, timeout: int = 600) -> tuple[bool, str]:
+         mpi_cmd: str, cwd: Path, timeout: int | None = None) -> tuple[bool, str]:
+    # The cap belongs with all the others. Sitting in a default argument
+    # it survived the sweep that moved the rest to sim_timeout, and on the
+    # cluster one of these spent 600.04 s under a 600 s cap on the CPU while
+    # the GPU run passed -- which reads as a device-dependent failure and
+    # is not one.
+    if timeout is None:
+        timeout = sim_timeout(900)
     if mpi_cmd == "srun":
         cmd = ["srun", "-n", str(np_procs), str(executable),
                "--config", str(config)]
@@ -102,10 +112,12 @@ def _materialise_yaml_a(src: Path, dst: Path, outdir: Path,
 
 def _materialise_yaml_b(src: Path, dst: Path, outdir: Path,
                         device: str, h5_input: Path) -> None:
-    """Run-(b) config: read sources + receivers from the run-(a) HDF5."""
+    """Run-(b) config: read sources + receivers from the run-(a) HDF5, an
+    observation file, which also sets the window."""
     with open(src) as f:
         cfg = yaml.safe_load(f)
-    cfg.setdefault("simulation", {})["steps"] = SHORT_STEPS
+    cfg.setdefault("simulation", {}).pop("steps", None)
+    cfg["simulation"].pop("t0", None)
     cfg["simulation"]["directory"] = str(outdir)
     vis = cfg.get("vis") or {}
     if "wavefield" in vis:

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SimulationFacadeSetup.cpp
  * @brief Setup methods for SimulationFacade class
@@ -13,49 +14,29 @@
  */
 
 #include "simulation/SimulationFacade.hpp"
-#include "operator/OperatorFactory.hpp"
+#include "util/Directories.hpp"
+#include "util/MeshPartWriter.hpp"
+#include "operator/damping/CerjanABC.hpp"
+#include "mesher/sphere/GriddedSurface.hpp"
+#include "geo/MeshProvenance.hpp"
+#include "simulation/MeshRecordCheck.hpp"
+#include "simulation/SpongeCheck.hpp"
 #include "common/Types.hpp"
 #include "config/ConfigLoaders.hpp"
-#include "srcrecv/SrcRecvLoaders.hpp"
 #include "config/ConfigTypes.hpp"
-#include "material/MaterialFactory.hpp"
-#include "material/isotropic_elastic/IsotropicElasticMaterial.hpp"
-#include "material/isotropic_acoustic/IsotropicAcousticMaterial.hpp"
-#include "material/ElasticMaterialBase.hpp"
-#include "material/AcousticMaterialBase.hpp"
-#include "operator/WaveOperatorBase2D.hpp"
-#include "operator/WaveOperatorBase3D.hpp"
 #include "util/Profiler.hpp"
-#include "material/isotropic_acoustic/IsotropicAcousticIO.hpp"
-#include "material/isotropic_elastic/IsotropicElasticIO.hpp"
 
-#include <cerrno>
-#ifndef __linux__
-#include <direct.h>
-#define mkdir(path, mode) _mkdir(path)
-#else
-#include <sys/stat.h>
-#endif
+#include <filesystem>
 
 namespace SEM {
+
+using namespace mesher::sphere;
 
 // =============================================================================
 // Helper Functions
 // =============================================================================
 
 namespace {
-
-/// Create directory (cross-platform)
-bool CreateDirectory(const std::string& path) {
-#ifdef __linux__
-    if (mkdir(path.c_str(), 0755) == 0 || errno == EEXIST) {
-#else
-    if (_mkdir(path.c_str()) == 0 || errno == EEXIST) {
-#endif
-        return true;
-    }
-    return false;
-}
 
 /// Validate local DOFs fit in int (for gather_map arrays)
 void ValidateLocalDOFSize(const ParFiniteElementSpace& fes, MPI_Comm comm, int rank) {
@@ -103,7 +84,7 @@ SimulationFacade<Dim>::LoadConfig(const std::string& yaml_file) {
     std::string output_dir = config_->GetOutputDirectory();
     if (!output_dir.empty()) {
         if (rank_ == 0) {
-            CreateDirectory(output_dir);
+            MakeDirectories(output_dir);
         }
         MPI_Barrier(comm_);
     }
@@ -111,11 +92,11 @@ SimulationFacade<Dim>::LoadConfig(const std::string& yaml_file) {
     // Extract common parameters and set in runner
     real_t dt = config_->GetDt();
     int nt = config_->GetNumSteps();
-    runner_.SetDt(dt);
-    runner_.SetNumSteps(nt);
+    fwd_.runner.SetDt(dt);
+    fwd_.runner.SetNumSteps(nt);
 
     // Set order in components
-    components_.SetOrder(config_->GetOrder());
+    fwd_.comp.SetOrder(config_->GetOrder());
 
     return *this;
 }
@@ -134,7 +115,7 @@ SimulationFacade<Dim>::LoadConfig(std::unique_ptr<YamlConfig> config) {
     std::string output_dir = config_->GetOutputDirectory();
     if (!output_dir.empty()) {
         if (rank_ == 0) {
-            CreateDirectory(output_dir);
+            MakeDirectories(output_dir);
         }
         MPI_Barrier(comm_);
     }
@@ -142,11 +123,11 @@ SimulationFacade<Dim>::LoadConfig(std::unique_ptr<YamlConfig> config) {
     // Extract common parameters and set in runner
     real_t dt = config_->GetDt();
     int nt = config_->GetNumSteps();
-    runner_.SetDt(dt);
-    runner_.SetNumSteps(nt);
+    fwd_.runner.SetDt(dt);
+    fwd_.runner.SetNumSteps(nt);
 
     // Set order in components
-    components_.SetOrder(config_->GetOrder());
+    fwd_.comp.SetOrder(config_->GetOrder());
 
     return *this;
 }
@@ -161,23 +142,29 @@ SimulationFacade<Dim>::SetupMeshFromConfig() {
     MFEM_VERIFY(config_, "Config must be loaded before SetupMeshFromConfig");
 
     constexpr int dim = Dim;
-    int order = components_.Order();
+    int order = fwd_.comp.Order();
+
+    // Before the file is opened: a 150 MB read is a poor way to find out the
+    // mesh was built from a different model.
+    CheckMeshWasBuiltForThisRun(*config_, comm_);
 
     // Load mesh via config loader
     std::unique_ptr<ParMesh> mesh(LoadParMesh(*config_, comm_));
+    // The observation file's positions are this mesh's, or the file was
+    // placed on another one.
+    CheckObservationFileMesh(*config_, *mesh);
 
-    // Set high-order mesh curvature for libCEED compatibility
-    mesh->SetCurvature(order, true, dim, mfem::Ordering::byNODES);
+    UseMeshGeometry(*mesh);
 
     // Save mesh if enabled in config (vis.mesh: true)
     if (config_->GetMeshSave()) {
         std::string vis_dir = config_->GetVisDirectory();
-        mkdir(vis_dir.c_str(), 0755);
-        mesh->SaveAsOne((vis_dir + "/mesh.mesh").c_str());
+        MakeDirectories(vis_dir);
+        WriteParMeshAsOne(*mesh, vis_dir + "/mesh.mesh");
     }
 
     // Set mesh in components
-    components_.SetMesh(std::move(mesh));
+    fwd_.comp.SetMesh(std::move(mesh));
 
     // Create FE spaces based on material type
     std::string mat_type_str = config_->GetMaterialType();
@@ -185,7 +172,7 @@ SimulationFacade<Dim>::SetupMeshFromConfig() {
     DomainType domain = GetDomainFromMaterial(mat_type);
     int vdim = (domain == DomainType::Solid) ? dim : 1;
 
-    components_.CreateFESpaces(order, vdim);
+    fwd_.comp.CreateFESpaces(order, vdim);
 
     mesh_ready_ = true;
 
@@ -198,33 +185,26 @@ SimulationFacade<Dim>::SetupMeshFromConfig() {
 
 template<int Dim>
 typename SimulationFacade<Dim>::DerivedType&
+SimulationFacade<Dim>::SetupScalesFromConfig() {
+    MFEM_VERIFY(mesh_ready_ && material_ready_,
+                "the units are taken from the mesh and the material");
+    scales_ = Scales{};
+    if (config_->GetScaling() != "auto") { return *this; }
+
+    ScaleSurvey survey;
+    SurveyMesh(survey, fwd_.comp.Mesh());
+    SurveyMaterial(survey, *fwd_.material);
+    scales_ = survey.Finish(comm_);
+    return *this;
+}
+
+template<int Dim>
+typename SimulationFacade<Dim>::DerivedType&
 SimulationFacade<Dim>::SetupMaterialFromConfig() {
     MFEM_VERIFY(config_, "Config must be loaded before SetupMaterialFromConfig");
     MFEM_VERIFY(mesh_ready_, "Mesh must be set up before material");
 
-    constexpr int dim = Dim;
-    const int order = components_.Order();
-    const int ngll = order + 1;
-    IntegrationRules gll_rules(0, Quadrature1D::GaussLobatto);
-
-    // Create tensor product GLL integration rule
-    const int exact = 2 * order - 1;
-    IntegrationRule ir_1d = gll_rules.Get(Geometry::SEGMENT, exact);
-
-    IntegrationRule ir;
-    if constexpr (dim == 2) {
-        ir = IntegrationRule(ir_1d, ir_1d);
-    } else {
-        ir = IntegrationRule(ir_1d, ir_1d, ir_1d);
-    }
-
-    // Load material configuration from YAML
-    MaterialConfig mat_config = LoadMaterialConfig(*config_);
-    // Dispatch (MaterialType → concrete class) is centralized in MaterialFactory.
-    // It also applies ApplyAttenuationCorrection() so that unrelaxed moduli are
-    // in place before operator setup.
-    material_ = SEM::material::CreateMaterial(
-        mat_config, components_.FESScalar(), ir, dim);
+    fwd_.material = fwd_.BuildMaterial(LoadMaterialConfig(*config_));
 
     material_ready_ = true;
 
@@ -236,106 +216,33 @@ SimulationFacade<Dim>::SetupMaterialFromConfig() {
 // =============================================================================
 
 template<int Dim>
+OperatorConfig SimulationFacade<Dim>::OperatorConfigFor(const MaterialBase& material) {
+    // The sponge on the boundaries the config names.
+    ABCConfig abc = config_->GetABCConfig();
+    VerifySpongeGeometry(*config_, abc);
+    DampingConfig sponge;
+    if (!abc.sides.empty()) {
+        Array<int> abc_attrs = GetABCBoundaryAttributes(abc, Dim, fwd_.comp.Mesh());
+        sponge = damping::SpongeConfigFor(
+            abc, std::vector<int>(abc_attrs.begin(), abc_attrs.end()), Dim);
+    }
+    // boundary.dirichlet: p = 0 (a solid naming one is refused at validation).
+    Array<int> held;
+    if (material.GetDomainType() == DomainType::Fluid) {
+        held = GetDirichletBoundaryAttributes(*config_, Dim, fwd_.comp.Mesh());
+    }
+    return fwd_.OperatorConfigFor(material, *config_, fwd_.runner.Dt(), scales_,
+                                   sponge, held, fwd_.comp.Mesh());
+}
+
+template<int Dim>
 typename SimulationFacade<Dim>::DerivedType&
 SimulationFacade<Dim>::SetupOperatorFromConfig() {
     MFEM_VERIFY(config_, "Config must be loaded before SetupOperatorFromConfig");
     MFEM_VERIFY(mesh_ready_, "Mesh must be set up before operator");
     MFEM_VERIFY(material_ready_, "Material must be set up before operator");
 
-    constexpr int dim = Dim;
-    int order = components_.Order();
-
-    // Build operator config
-    OperatorConfig op_config;
-    op_config.dt = runner_.Dt();
-
-    // Setup damping from config
-    ABCConfig abc = config_->GetABCConfig();
-    if (!abc.sides.empty()) {
-        Array<int> abc_attrs = GetABCBoundaryAttributes(abc, dim);
-        if (abc_attrs.Size() > 0) {
-            std::vector<real_t> lengths, alphas;
-            if constexpr (dim == 2) {
-                lengths = {abc.thickness, abc.thickness};
-                alphas = {abc.alpha, abc.alpha};
-            } else {
-                lengths = {abc.thickness, abc.thickness, abc.thickness};
-                alphas = {abc.alpha, abc.alpha, abc.alpha};
-            }
-            std::vector<int> attrs_vec(abc_attrs.GetData(),
-                                       abc_attrs.GetData() + abc_attrs.Size());
-            op_config.damping = DampingConfig(lengths, alphas, attrs_vec);
-        }
-    }
-
-    // Setup Dirichlet BC (zero-pressure free surface for fluid/acoustic).
-    // Gated on domain rather than specific MaterialType so that future acoustic
-    // models pick this up automatically. Elastic operators currently do not
-    // implement Dirichlet BC (see WaveOperator::SetupDirichletBC default).
-    if (material_->GetDomainType() == DomainType::Fluid) {
-        Array<int> dirichlet_attrs = GetDirichletBoundaryAttributes(*config_, dim);
-        if (dirichlet_attrs.Size() > 0) {
-            // True DOFs (for RHS zeroing in ApplyBoundaryConditions)
-            op_config.dirichlet_tdof = GetDirichletTrueDofs(components_.FES(), dirichlet_attrs);
-
-            // Local DOFs (for state vector enforcement in EnforceDirichletBC)
-            ParMesh* pmesh = components_.FES().GetParMesh();
-            int max_bdr = pmesh->bdr_attributes.Size() > 0
-                          ? pmesh->bdr_attributes.Max() : 0;
-            if (max_bdr > 0) {
-                Array<int> ess_bdr(max_bdr);
-                ess_bdr = 0;
-                for (int i = 0; i < dirichlet_attrs.Size(); i++) {
-                    int attr = dirichlet_attrs[i];
-                    if (attr > 0 && attr <= max_bdr) {
-                        ess_bdr[attr - 1] = 1;
-                    }
-                }
-                Array<int> ess_vdofs;
-                components_.FES().GetEssentialVDofs(ess_bdr, ess_vdofs);
-                for (int i = 0; i < ess_vdofs.Size(); i++) {
-                    if (ess_vdofs[i] == -1) {
-                        op_config.dirichlet_ldof.Append(i);
-                    }
-                }
-            }
-        }
-    }
-
-    // Create operator using type-safe factory functions.
-    // Dispatched by domain (Solid→Elastic, Fluid→Acoustic) so that new solid
-    // materials (VTI, TTI, Orthotropic, Poroelastic, ...) route to the elastic
-    // operator factory automatically without editing this switch.
-    const DomainType domain = material_->GetDomainType();
-    if constexpr (Dim == 2) {
-        if (domain == DomainType::Solid) {
-            op_ = CreateElasticOperator2D(
-                components_.FES(), order,
-                static_cast<const ElasticMaterialBase2D&>(*material_),
-                op_config);
-        } else {  // Fluid
-            op_ = CreateAcousticOperator2D(
-                components_.FES(), order,
-                static_cast<const AcousticMaterialBase2D&>(*material_),
-                op_config);
-        }
-    } else {
-        if (domain == DomainType::Solid) {
-            op_ = CreateElasticOperator3D(
-                components_.FES(), order,
-                static_cast<const ElasticMaterialBase3D&>(*material_),
-                op_config);
-        } else {  // Fluid
-            op_ = CreateAcousticOperator3D(
-                components_.FES(), order,
-                static_cast<const AcousticMaterialBase3D&>(*material_),
-                op_config);
-        }
-    }
-
-    // Create time integrator
-    integrator_ = std::make_unique<NewmarkCentralDifference>();
-
+    fwd_.SetupOperator(*config_, scales_, OperatorConfigFor(*fwd_.material));
     operator_ready_ = true;
 
     return *this;
@@ -352,53 +259,23 @@ SimulationFacade<Dim>::SetupSourcesFromConfig() {
     MFEM_VERIFY(mesh_ready_, "Mesh must be set up before sources");
     MFEM_VERIFY(operator_ready_, "Operator must be set up before sources");
 
-    constexpr int dim = Dim;
-    int nt = runner_.NumSteps();
-    real_t dt = runner_.Dt();
+    // A geographic source with a datum drops along the radius, as a station
+    // does: placed along z instead, a source and a station asking for the same
+    // 100 km at the same latitude and longitude ended up 39 km apart.
+    fwd_.LoadSources(*config_, fwd_.LoadSourceConfig(*config_),
+                      fwd_.runner.NumSteps(), fwd_.runner.Dt(), comm_, nullptr);
 
-    // Determine domain from material type
-    DomainType domain = GetDomainFromMaterial(material_->GetType());
-
-    if (domain == DomainType::Solid) {
-        // Elastic/Viscoelastic sources
-        if constexpr (dim == 2) {
-            SourceConfig::Config2D src_config = LoadSourceConfig2D(*config_);
-            sources_ = PointSourceCollection::FromConfig(
-                src_config, &components_.FES(), nt, dt, comm_);
-        } else {
-            SourceConfig::Config3D src_config = LoadSourceConfig3D(*config_);
-            sources_ = PointSourceCollection::FromConfig(
-                src_config, &components_.FES(), nt, dt, comm_);
-        }
-    } else {
-        // Acoustic sources
-        // Note: For viscoacoustic, material_.Kappa() is already corrected to unrelaxed
-        // value in SetupMaterialFromConfig() via ApplyAttenuationCorrection()
-        //
-        // phi-u_s formulation (recorded pressure P = -d^2 phi/dt^2): in inversion
-        // and misfit_only the STF comes from the FWI driver as a plain pressure
-        // wavelet, so convert it to the phi-source here (\int\int (-stf) dt dt).
-        // The driver no longer pre-integrates. Pure forward runs inject the STF
-        // as given.
-        const std::string sim_mode = config_->GetSimulationMode();
-        const bool phi_integrate =
-            (sim_mode == "inversion" || sim_mode == "misfit_only");
-        if constexpr (dim == 2) {
-            const auto& acoustic_mat = static_cast<const AcousticMaterialBase2D&>(*material_);
-            SourceConfig::Config2D src_config = LoadSourceConfig2D(*config_);
-            sources_ = PointSourceCollection::FromConfigAcoustic(
-                src_config, &components_.FES(), acoustic_mat.Kappa(), nt, dt, comm_,
-                phi_integrate);
-        } else {
-            const auto& acoustic_mat = static_cast<const AcousticMaterialBase3D&>(*material_);
-            SourceConfig::Config3D src_config = LoadSourceConfig3D(*config_);
-            sources_ = PointSourceCollection::FromConfigAcoustic(
-                src_config, &components_.FES(), acoustic_mat.Kappa(), nt, dt, comm_,
-                phi_integrate);
-        }
+    // The amplitude unit is the displacement the largest nodal source term
+    // makes against one element's stiffness; the sources are then divided by
+    // the load unit it gives.
+    if (scales_.enabled) {
+        scales_.amplitude = 1.0;
+        scales_.amplitude = AmplitudeScale(
+            fwd_.PeakLoad() / scales_.LoadUnit(fwd_.Solid()), comm_);
+        fwd_.ScaleSources(scales_);
     }
 
-    op_->SetupSource(*sources_);
+    fwd_.op->SetupSource(*fwd_.sources);
     sources_ready_ = true;
 
     return *this;
@@ -420,36 +297,31 @@ SimulationFacade<Dim>::SetupReceiversFromConfig() {
         return *this;
     }
 
-    int nt = runner_.NumSteps();
-    real_t dt = runner_.Dt();
-
-    // Determine domain from material type
-    DomainType domain = GetDomainFromMaterial(material_->GetType());
-
-    receivers_.reset(LoadReceivers(*config_, components_.FES(), &comm_, domain, nt, dt));
-
-    if (receivers_) {
-        receivers_->SetFields(&components_.U(), &components_.V(), &components_.A());
-        receivers_ready_ = true;
-
-        // Set output configuration for Save()
-        std::vector<std::string> recv_formats = config_->GetReceiverOutputFormats();
-        std::string recv_filename = "";
-        for (const auto& f : recv_formats) {
-            if (f == "hdf5" || f == "su") {
-                recv_filename = config_->GetReceiverOutputFilename();
-                break;
-            }
+    // HDF5 and SU are written under the config's file name; the other
+    // formats name their files themselves.
+    std::string recv_filename = "";
+    for (const auto& f : config_->GetReceiverOutputFormats()) {
+        if (f == "hdf5" || f == "su") {
+            recv_filename = config_->GetReceiverOutputFilename();
+            break;
         }
-        receivers_->SetOutputConfig(recv_formats, config_->GetOutputDirectory(), recv_filename);
-
-        // Set receivers in IO component
-        io_.SetReceivers(receivers_.get());
-
-        // Save filtered receivers log if any were filtered
-        if (receivers_->HasFilteredReceivers()) {
-            std::string output_dir = config_->GetOutputDirectory();
-            receivers_->SaveFilteredLog(output_dir + "/filtered_receivers.txt");
+    }
+    const std::string filtered = fwd_.LoadReceivers(
+        *config_, fwd_.runner.NumSteps(), fwd_.runner.Dt(), scales_, comm_, nullptr,
+        recv_filename);
+    if (fwd_.receivers) {
+        receivers_ready_ = true;
+    }
+    if (!filtered.empty()) {
+        // Stations were asked for and none of them is in the mesh. The run
+        // is about to record nothing at all, which reads afterwards as a
+        // quiet simulation rather than as a config that missed.
+        long long kept = fwd_.receivers->NumReceivers();
+        long long kept_any = 0;
+        MPI_Allreduce(&kept, &kept_any, 1, MPI_LONG_LONG, MPI_MAX, comm_);
+        if (kept_any == 0 && IsRoot()) {
+            std::cerr << "WARNING: every receiver was filtered; this run "
+                         "will record nothing. See " << filtered << std::endl;
         }
     }
 
@@ -477,6 +349,8 @@ SimulationFacade<Dim>::SetupFromConfig() {
     }
     memory_report_.Record("MaterialSetup");
 
+    SetupScalesFromConfig();
+
     {
         PROFILE_REGION("Setup:OperatorFromConfig");
         SetupOperatorFromConfig();
@@ -484,7 +358,7 @@ SimulationFacade<Dim>::SetupFromConfig() {
     memory_report_.Record("OperatorBuilt");
 
     // Validate DOF sizes before kernel allocations (gather_map uses int)
-    ValidateLocalDOFSize(components_.FES(), comm_, rank_);
+    ValidateLocalDOFSize(fwd_.comp.FES(), comm_, rank_);
 
     {
         PROFILE_REGION("Setup:SourcesFromConfig");
@@ -494,6 +368,9 @@ SimulationFacade<Dim>::SetupFromConfig() {
         PROFILE_REGION("Setup:ReceiversFromConfig");
         SetupReceiversFromConfig();
     }
+    CheckPointsOutsideSponge(*fwd_.op, fwd_.comp.Mesh(), fwd_.sources.get(),
+                             fwd_.receivers.get(),
+                             config_->GetABCConfig().allow_points_inside, comm_);
     memory_report_.Record("SourceReceiverSetup");
 
     // Check CFL condition using factor from config (warn but don't abort by default)
@@ -505,10 +382,6 @@ SimulationFacade<Dim>::SetupFromConfig() {
     real_t ppw_required = config_->GetPPW();
     CheckWavelengthSampling(f_max, ppw_required, true);
 
-    // Free setup-only resources (mass integrator, mass coefficient) to save memory
-    if (op_) {
-        op_->FreeSetupResources();
-    }
     memory_report_.Record("SetupComplete");
 
     return *this;
@@ -522,39 +395,7 @@ template<int Dim>
 void SimulationFacade<Dim>::DeviceInit() {
     PROFILE_REGION("DeviceInit");
 
-    // 1. Solution vectors
-    components_.U().UseDevice(true);
-    components_.V().UseDevice(true);
-    components_.A().UseDevice(true);
-
-    // 2. Wave operator (includes integrators, geometry, DOFs, mass/damping)
-    if (op_) {
-        // Call the appropriate DeviceInit based on dimension
-        if constexpr (Dim == 3) {
-            auto* op3d = dynamic_cast<WaveOperatorBase3D*>(op_.get());
-            if (op3d) {
-                op3d->DeviceInit();
-            }
-        } else {
-            auto* op2d = dynamic_cast<WaveOperatorBase2D*>(op_.get());
-            if (op2d) {
-                op2d->DeviceInit();
-            }
-        }
-    }
-
-    // 3. Sources
-    if (sources_) {
-        sources_->EnableDevice();
-        sources_->SyncToDevice();
-    }
-
-    // 4. Receivers (GPU recording buffers)
-    if (receivers_) {
-        int buffer_steps = config_ ? config_->GetReceiverBufferSteps() : 0;
-        receivers_->DeviceInit(buffer_steps);
-    }
-
+    fwd_.DeviceInit(config_ ? config_->GetReceiverBufferSteps() : 0);
 }
 
 // =============================================================================
@@ -571,6 +412,12 @@ template SimulationFacade<3>::DerivedType& SimulationFacade<3>::SetupMeshFromCon
 
 template SimulationFacade<2>::DerivedType& SimulationFacade<2>::SetupMaterialFromConfig();
 template SimulationFacade<3>::DerivedType& SimulationFacade<3>::SetupMaterialFromConfig();
+
+template SimulationFacade<2>::DerivedType& SimulationFacade<2>::SetupScalesFromConfig();
+template SimulationFacade<3>::DerivedType& SimulationFacade<3>::SetupScalesFromConfig();
+
+template OperatorConfig SimulationFacade<2>::OperatorConfigFor(const MaterialBase&);
+template OperatorConfig SimulationFacade<3>::OperatorConfigFor(const MaterialBase&);
 
 template SimulationFacade<2>::DerivedType& SimulationFacade<2>::SetupOperatorFromConfig();
 template SimulationFacade<3>::DerivedType& SimulationFacade<3>::SetupOperatorFromConfig();

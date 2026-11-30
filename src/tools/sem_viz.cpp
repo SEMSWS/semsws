@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file sem_viz.cpp
  * @brief Offline visualisation tool: ADIOS2 .bp (MaterialField layout) → GLVis / ParaView / GMT
@@ -31,11 +32,14 @@
  * MPI: must be invoked with the same `-np N` used when writing the .bp.
  */
 
+#include "config/ConfigError.hpp"
 #include "config/ConfigLoaders.hpp"
 #include "config/YamlConfig.hpp"
-#include "io/ADIOS2IO.hpp"
+#include "material/ADIOS2IO.hpp"
 #include "io/FieldVizWriter.hpp"
 #include "material/MaterialField.hpp"
+#include "ToolArgs.hpp"
+#include "ToolMain.hpp"
 
 #include <mfem.hpp>
 
@@ -61,14 +65,14 @@ struct CliArgs {
     std::string config_file;
     std::string output_dir = "viz";
     std::string device_str = "cpu";
-    std::string var_name = "data";               // BP variable name
-    std::vector<std::string> formats;            // subset of {"paraview","glvis","gmt"}
+    std::vector<std::string> formats;            // field formats of OutputFormatTable
     std::array<int, 2> resolution = {200, 200};
     int refinement = 1;
     std::string data_format = "binary32";
     int compression = -1;
     std::vector<NamedInput> inputs;
     GMTCrossSections cross_sections;
+    std::unique_ptr<YamlConfig> config;
 };
 
 std::vector<std::string> SplitCsv(const std::string& s, char sep = ',') {
@@ -96,27 +100,31 @@ NamedInput ParseInputSpec(const std::string& spec) {
     return {name, spec};
 }
 
-// Parse "yz=1,2;xz=3;xy=-1000" into a GMTCrossSections.
-GMTCrossSections ParseCrossSections(const std::string& spec) {
-    GMTCrossSections cs;
+// Parse "yz=1,2;xz=3;xy=-1000" into a GMTCrossSections. False on anything
+// else, so a typo in a plane name or a coordinate is not dropped in silence.
+bool ParseCrossSections(const std::string& spec, GMTCrossSections& cs) {
     for (const auto& group : SplitCsv(spec, ';')) {
         auto eq = group.find('=');
-        if (eq == std::string::npos) continue;
+        if (eq == std::string::npos) return false;
         std::string plane = group.substr(0, eq);
         std::vector<real_t>* target = nullptr;
         if (plane == "yz") target = &cs.yz;
         else if (plane == "xz") target = &cs.xz;
         else if (plane == "xy") target = &cs.xy;
-        else continue;
+        else return false;
         for (const auto& v : SplitCsv(group.substr(eq + 1), ',')) {
-            target->push_back(std::stod(v));
+            double x = 0.0;
+            if (!ToolArgs::ToDouble(v, x)) return false;
+            target->push_back(static_cast<real_t>(x));
         }
     }
-    return cs;
+    return true;
 }
 
-void PrintUsage() {
-    std::cerr <<
+std::string Usage() {
+    std::string formats;
+    for (const std::string& f : OutputFormatNames(true)) { formats += f + ","; }
+    return
 "Usage: mpirun -np N sem_viz --config C.yaml [options] --input name=X.bp [...]\n\n"
 "Required:\n"
 "  --config <yaml>            Config used when generating the .bp files\n"
@@ -126,7 +134,7 @@ void PrintUsage() {
 "Common options:\n"
 "  --output-dir <path>        Output root (default: viz)\n"
 "  --format <list>            Comma-separated subset of\n"
-"                             {paraview,glvis,gmt,all} (default: all)\n"
+"                             {" + formats + "all} (default: all)\n"
 "  --resolution <nx,ny>       GMT grid size (default: 200,200)\n"
 "  --refinement <k>           ParaView element subdivision (default: 1)\n"
 "  --data-format <fmt>        ParaView data encoding:\n"
@@ -134,90 +142,118 @@ void PrintUsage() {
 "  --compression <n>          ParaView zlib level 0-9, -1=default\n"
 "  --cross-sections <spec>    3D GMT slice spec, e.g.\n"
 "                             'yz=5000;xz=5000;xy=-1000'\n"
-"  --var <name>               BP variable name (default: data)\n"
-"  --device <cpu|cuda>        (default: cpu)\n";
+"  --device <name>            Accepted and ignored: this tool runs on the host\n";
 }
 
-bool ParseCli(int argc, char** argv, CliArgs& out) {
+/// -1 when the tool should run, otherwise the exit code.
+int ParseCli(int argc, char** argv, CliArgs& out) {
     std::string fmt_spec = "all";
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        auto next = [&]() -> std::string {
-            if (i + 1 >= argc) {
-                if (Mpi::Root()) std::cerr << "missing value for " << a << "\n";
-                return {};
-            }
-            return argv[++i];
-        };
-        if (a == "--config")            out.config_file = next();
-        else if (a == "--input")        out.inputs.push_back(ParseInputSpec(next()));
-        else if (a == "--output-dir")   out.output_dir = next();
-        else if (a == "--format")       fmt_spec = next();
-        else if (a == "--resolution") {
-            auto parts = SplitCsv(next());
-            if (parts.size() == 2) {
-                out.resolution[0] = std::stoi(parts[0]);
-                out.resolution[1] = std::stoi(parts[1]);
-            }
+    std::vector<std::string> input_specs;
+    std::vector<int> resolution;
+    std::string cross_sections;
+    ToolArgs args("sem_viz", argc, argv);
+    args.Usage(Usage());
+    args.Add({"--config"}, out.config_file);
+    args.Repeat({"--input"}, input_specs);
+    args.Add({"--output-dir"}, out.output_dir);
+    args.Add({"--format"}, fmt_spec);
+    args.Add({"--resolution"}, resolution);
+    args.Add({"--refinement"}, out.refinement);
+    args.Add({"--data-format"}, out.data_format);
+    args.Add({"--compression"}, out.compression);
+    args.Add({"--cross-sections"}, cross_sections);
+    // Accepted because the driver passes --device to every tool; this one
+    // runs on the host and builds no Device.
+    args.Add({"--device"}, out.device_str);
+    if (!args.Parse()) { return args.ExitCode(); }
+
+    if (out.config_file.empty() || input_specs.empty()) {
+        return args.Fail("--config and --input are required");
+    }
+    for (const auto& spec : input_specs) {
+        out.inputs.push_back(ParseInputSpec(spec));
+        const std::string& name = out.inputs.back().name;
+        if (name.empty() || out.inputs.back().path.empty()) {
+            return args.Fail("--input expects name=path.bp or path.bp, got '" + spec + "'");
         }
-        else if (a == "--refinement")   out.refinement = std::stoi(next());
-        else if (a == "--data-format")  out.data_format = next();
-        else if (a == "--compression")  out.compression = std::stoi(next());
-        else if (a == "--cross-sections") out.cross_sections = ParseCrossSections(next());
-        else if (a == "--var")          out.var_name = next();
-        else if (a == "--device")       out.device_str = next();
-        else if (a == "-h" || a == "--help") { PrintUsage(); return false; }
-        else {
-            if (Mpi::Root()) std::cerr << "unknown argument: " << a << "\n";
-            return false;
+        for (std::size_t k = 0; k + 1 < out.inputs.size(); k++) {
+            if (out.inputs[k].name == name) {
+                return args.Fail("two inputs are named '" + name + "', and the second "
+                                 "would overwrite the first's files; name them apart "
+                                 "with --input name=path.bp");
+            }
         }
     }
-
-    if (out.config_file.empty() || out.inputs.empty()) {
-        if (Mpi::Root()) PrintUsage();
-        return false;
+    if (out.refinement < 1) {
+        return args.Fail("--refinement expects 1 or more, got "
+                         + std::to_string(out.refinement));
+    }
+    if (out.data_format != "ascii" && out.data_format != "binary"
+        && out.data_format != "binary32") {
+        return args.Fail("--data-format expects ascii, binary or binary32, got '"
+                         + out.data_format + "'");
+    }
+    if (out.compression < -1 || out.compression > 9) {
+        return args.Fail("--compression expects -1 (the default) or 0 to 9, got "
+                         + std::to_string(out.compression));
+    }
+    if (args.Given("--resolution")) {
+        if (resolution.size() != 2 || resolution[0] < 2 || resolution[1] < 2) {
+            return args.Fail("--resolution expects nx,ny, each at least 2");
+        }
+        out.resolution = {resolution[0], resolution[1]};
+    }
+    if (!ParseCrossSections(cross_sections, out.cross_sections)) {
+        return args.Fail("--cross-sections expects e.g. 'yz=5000;xz=5000;xy=-1000', got '"
+                         + cross_sections + "'");
     }
 
     // Expand format list
+    const std::vector<std::string> known = OutputFormatNames(true);
     if (fmt_spec == "all") {
-        out.formats = {"paraview", "glvis", "gmt"};
+        out.formats = known;
     } else {
         out.formats = SplitCsv(fmt_spec);
+        const bool every_known = std::all_of(
+            out.formats.begin(), out.formats.end(), [&](const std::string& f) {
+                return std::find(known.begin(), known.end(), f) != known.end();
+            });
+        // SplitCsv drops an empty item; an empty item is a typo all the same.
+        const auto items = std::count(fmt_spec.begin(), fmt_spec.end(), ',') + 1;
+        if (!every_known || static_cast<std::size_t>(items) != out.formats.size()) {
+            return args.Fail("--format expects a comma-separated list of the "
+                             "formats above, or all; got '" + fmt_spec + "'");
+        }
     }
-    return true;
+
+    out.config = std::make_unique<YamlConfig>(out.config_file);
+    SEM_CONFIG_REQUIRE(out.config->IsValid(),
+                       "Config error: " << out.config->GetValidationError());
+    if (!out.cross_sections.Empty() && out.config->GetDimension() == 2) {
+        return args.Fail("--cross-sections slices a 3D mesh; this config is 2D");
+    }
+    return -1;
 }
 
 }  // anonymous namespace
 
-int main(int argc, char* argv[]) {
+static int Main(int argc, char* argv[]) {
     Mpi::Init(argc, argv);
-    Hypre::Init();
 
     CliArgs args;
-    if (!ParseCli(argc, argv, args)) {
-        return 1;
+    if (const int rc = ParseCli(argc, argv, args); rc >= 0) {
+        return rc;
     }
 
-    Device device(args.device_str);
     MPI_Comm comm = MPI_COMM_WORLD;
 
-    // ---- Load config / mesh / FES -----------------------------------------
-    YamlConfig config(args.config_file);
-    if (!config.IsValid()) {
-        if (Mpi::Root()) {
-            std::cerr << "Config error: " << config.GetValidationError() << std::endl;
-        }
-        return 1;
-    }
+    // ---- Load mesh / FES ---------------------------------------------------
+    SemSpace space = LoadSemSpace(*args.config, comm);
+    const int dim = space.dim;
 
-    const int order = config.GetOrder();
-    const int dim   = config.GetDimension();
-
-    std::unique_ptr<ParMesh> pmesh(LoadParMesh(config, comm));
-    pmesh->SetCurvature(order, true, dim, Ordering::byNODES);
-
-    H1_FECollection fec(order, dim, BasisType::GaussLobatto);
-    ParFiniteElementSpace fes(pmesh.get(), &fec);
+    ParMesh* pmesh = space.mesh.get();
+    // Drawn on the points the values are at, every element its own.
+    FieldVizWriter::PointSpace drawn(*pmesh, space.order);
 
     // ---- Load each BP input as a ParGridFunction --------------------------
     // Kept in parallel vectors so the writer API's expected layout
@@ -230,13 +266,11 @@ int main(int argc, char* argv[]) {
         if (Mpi::Root()) {
             std::cout << "Loading [" << in.name << "] from " << in.path << "\n";
         }
-        auto gf = std::make_unique<ParGridFunction>(&fes);
+        auto gf = std::make_unique<ParGridFunction>(&drawn.fes);
         if (dim == 2) {
-            MaterialField f = LoadFieldBP(in.path, args.var_name, comm);
-            f.ToParGridFunction(fes, *gf);
+            LoadFieldBP(in.path, "data", comm).ToL2GridFunction(*gf);
         } else {
-            MaterialField3D f = LoadFieldBP3D(in.path, args.var_name, comm);
-            f.ToParGridFunction(fes, *gf);
+            LoadFieldBP3D(in.path, "data", comm).ToL2GridFunction(*gf);
         }
         fields.emplace_back(in.name, gf.get());
         owned.push_back(std::move(gf));
@@ -253,15 +287,7 @@ int main(int argc, char* argv[]) {
     // ---- Dispatch ----------------------------------------------------------
     for (const auto& f : args.formats) {
         fmt.type = f;
-        if (f == "paraview") {
-            FieldVizWriter::WriteParaView(args.output_dir, "", fields, fmt, pmesh.get());
-        } else if (f == "glvis") {
-            FieldVizWriter::WriteGLVis(args.output_dir, "", fields);
-        } else if (f == "gmt") {
-            FieldVizWriter::WriteGMT(args.output_dir, "", fields, fmt, *pmesh, comm);
-        } else if (Mpi::Root()) {
-            std::cerr << "sem_viz: unknown format '" << f << "' (skipped)\n";
-        }
+        FieldVizWriter::Write(args.output_dir, "", fields, fmt, *pmesh, comm);
     }
 
     if (Mpi::Root()) {
@@ -271,4 +297,8 @@ int main(int argc, char* argv[]) {
     }
 
     return 0;
+}
+
+int main(int argc, char* argv[]) {
+    return SEM::RunToolMain(argc, argv, Main);
 }

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Phase 2A tests for FluidSolidInterface (Doc §Q.2 Test 2.1/2.2/2.3):
 
@@ -23,46 +24,26 @@ from pathlib import Path
 
 import pytest
 
+from mesher_probe import fluid_over_solid
+from conftest import sim_timeout  # noqa: E402
+
 
 TEST_DIR        = Path(__file__).parent
 GENERATE_SCRIPT = TEST_DIR / "generate_probe_mesh.py"
 
 
 @pytest.fixture(scope="module")
-def probe_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "coupling_probe_interface",   # CMake build dir
-        build_dir / "bin" / "coupling_probe_interface",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"coupling_probe_interface not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
+def probe_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "coupling_probe_interface")
 
 
 @pytest.fixture(scope="module")
-def gmsh_available() -> None:
-    try:
-        import gmsh  # noqa: F401
-    except ImportError:
-        pytest.skip("gmsh python module not installed")
-
-
-@pytest.fixture(scope="module")
-def probe_mesh(tmp_path_factory, gmsh_available, request) -> Path:
+def probe_mesh(tmp_path_factory, build_dir, request) -> Path:
     keep = bool(request.config.getoption("--keep-results"))
     work = tmp_path_factory.mktemp("coupling_iface_probe")
-    mesh_file = work / "probe.msh"
-    subprocess.run(
-        ["python3", str(GENERATE_SCRIPT),
-         "--output", str(mesh_file),
-         "--lx", "600", "--ly", "300", "--lz", "400",
-         "--nx", "6", "--ny", "3", "--nz-half", "4"],
-        check=True, capture_output=True, text=True,
-    )
+    mesh_file = fluid_over_solid(build_dir, work, "probe",
+                                 lx=600.0, ly=300.0, lz=400.0,
+                                 nx=6, ny=3, nz_half=4)
     yield mesh_file
     if keep:
         print(f"\n[--keep-results] interface probe workspace retained: {work}")
@@ -87,7 +68,7 @@ def _run(exe: Path, mesh: Path, np_procs: int, mpi_cmd: str,
     else:
         cmd = [mpi_cmd, "-np", str(np_procs), str(exe),
                "--mesh", str(mesh), "--order", str(order), "--dim", "3"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(120))
     assert proc.returncode == 0, (
         f"probe exited {proc.returncode}\ncmd: {' '.join(cmd)}\n"
         f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
@@ -160,20 +141,15 @@ def test_jacobianw_sum_equals_face_area(probe_exe: Path, probe_mesh: Path,
 
 
 @pytest.fixture(scope="module")
-def tall_mesh(tmp_path_factory, gmsh_available, request) -> Path:
+def tall_mesh(tmp_path_factory, build_dir, request) -> Path:
     """Mesh shaped so METIS at np=2 lands on an interface-aligned cut
     (all fluid on rank 0, all solid on rank 1). Used to force the Phase
     2B-i remote-face classification path."""
     keep = bool(request.config.getoption("--keep-results"))
     work = tmp_path_factory.mktemp("coupling_tall_probe")
-    mesh_file = work / "tall.msh"
-    subprocess.run(
-        ["python3", str(GENERATE_SCRIPT),
-         "--output", str(mesh_file),
-         "--lx", "100", "--ly", "100", "--lz", "1000",
-         "--nx", "2", "--ny", "2", "--nz-half", "4"],
-        check=True, capture_output=True, text=True,
-    )
+    mesh_file = fluid_over_solid(build_dir, work, "tall",
+                                 lx=100.0, ly=100.0, lz=1000.0,
+                                 nx=2, ny=2, nz_half=4)
     yield mesh_file
     if keep:
         print(f"\n[--keep-results] tall-mesh probe workspace retained: {work}")

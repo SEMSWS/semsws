@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Bundled shell scripts shipped with the driver."""
 
 from importlib.resources import files

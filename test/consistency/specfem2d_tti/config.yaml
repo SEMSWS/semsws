@@ -1,0 +1,82 @@
+name: aniso box vs SPECFEM2D
+simulation:
+  dimension: 2
+  order: 4
+  dt: 0.0005
+  steps: 2800
+  cfl_factor: 0.3
+  directory: ./results
+  log_interval: 1000
+mesh:
+  type: internal
+  origin:
+  - 0.0
+  - 0.0
+  size:
+  - 8000.0
+  - 8000.0
+  elements:
+  - 80
+  - 80
+  max_freq: 12.5
+  ppw: 5.0
+material:
+  type: anisotropic_elastic
+  format: constant
+  c11: 26704015881.33386
+  c13: 9445073135.556427
+  c15: -1957063905.8931575
+  c33: 23329015881.33386
+  c35: -965771831.8793216
+  c55: 8358044118.666147
+  rho: 2500.0
+boundary:
+  dirichlet: []
+device:
+  type: cpu
+sources:
+  list:
+  - type: force
+    location:
+    - 4000.0
+    - 4000.0
+    direction:
+    - 0.0
+    - 1.0
+    wavelet:
+      type: ricker
+      frequency: 5.0
+      delay: 0.24
+      amplitude: 10000000000.0
+receivers:
+  output:
+    formats:
+    - ascii
+    filename: rcv
+  type:
+  - DISP
+  list:
+  - name: S00
+    location:
+    - 4800.0
+    - 4000.0
+  - name: S01
+    location:
+    - 4692.820323027551
+    - 4400.0
+  - name: S02
+    location:
+    - 4400.0
+    - 4692.820323027551
+  - name: S03
+    location:
+    - 4000.0
+    - 4800.0
+  - name: S04
+    location:
+    - 3600.0
+    - 4692.820323027551
+  - name: S05
+    location:
+    - 3307.1796769724488
+    - 4400.0

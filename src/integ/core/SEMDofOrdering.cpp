@@ -1,185 +1,64 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SEMDofOrdering.cpp
- * @brief Implementation of DOF ordering computation for SEM integrators
+ * @brief See SEMDofOrdering.hpp.
  */
 
 #include "integ/core/SEMDofOrdering.hpp"
+#include "util/FESOrder.hpp"
 
 namespace SEM {
 
-// =============================================================================
-// SEMDofOrdering2D Implementation
-// =============================================================================
-
-void SEMDofOrdering2D::ComputeScalar(const FiniteElementSpace& fes, int order)
+template <int Dim>
+void SEMDofOrdering<Dim>::Compute(const FiniteElementSpace& fes)
 {
-    Mesh* mesh = fes.GetMesh();
-    ne = mesh->GetNE();
+    const int order = SafeFESOrder(fes);
+    ne = fes.GetMesh()->GetNE();
     ngll = order + 1;
-    field_type = FieldType::Scalar;
+    vdim = fes.GetVDim();
+    MFEM_VERIFY(vdim == 1 || vdim == Dim, "SEMDofOrdering: a space of " << vdim
+                << " components in " << Dim << "D");
+    comp_offset = vdim == 1 ? 0
+                  : fes.GetOrdering() == Ordering::byNODES ? fes.GetNDofs() : 1;
 
-    const int ngll2 = ngll * ngll;
-    gather_map.SetSize(ne * ngll2);
+    const int points = PointsPerElement<Dim>(ngll);
+    gather_map.SetSize(ne * points);
+    // Written through the host pointer: the map may already live on the
+    // device from an earlier call, and operator[] would write a host copy
+    // the device never sees.
+    int* gmap = gather_map.HostWrite();
 
-    // Get lexicographic ordering (H1_QuadrilateralElement is a NodalFiniteElement)
-    H1_QuadrilateralElement quad_fe(order);
-    const Array<int>& lex_ref = quad_fe.GetLexicographicOrdering();
+    const H1TensorElement<Dim> fe(order, BasisType::GaussLobatto);
+    const Array<int>& lex = fe.GetLexicographicOrdering();
 
-    Array<int> dof_ids;
+    Array<int> vdofs;
     for (int e = 0; e < ne; e++) {
-        fes.GetElementDofs(e, dof_ids);
-        for (int iy = 0; iy < ngll; iy++) {
-            for (int ix = 0; ix < ngll; ix++) {
-                // Legacy indexing: (e * ngll + iy) * ngll + ix
-                int local_idx = (e * ngll + iy) * ngll + ix;
-                // Legacy lex uses column-major: lex[ix + iy * ngll]
-                int lex_local = ix + iy * ngll;
-                int lex_idx = lex_ref[lex_local];
-                gather_map[local_idx] = dof_ids[lex_idx];
+        fes.GetElementVDofs(e, vdofs);
+        for (int q = 0; q < points; q++) {
+            // The element vdofs list component by component, `points` apart.
+            const int v = vdofs[lex[q]];
+            for (int c = 1; c < vdim; c++) {
+                MFEM_VERIFY(vdofs[lex[q] + c * points] == v + c * comp_offset,
+                            "SEMDofOrdering: the component " << c << " vdof of a node is "
+                            "not its x vdof + " << c * comp_offset);
             }
+            gmap[e * points + q] = v;
         }
     }
 
-    // Enable device memory AFTER all data is written
-    // This ensures the first Read() call will sync host->device
+    // Device memory after the data is written, so that the first Read() syncs.
     gather_map.GetMemory().UseDevice(true);
-
-    // Force host→device sync for GPU builds
     SyncToDevice();
 }
 
-void SEMDofOrdering2D::ComputeVector(const FiniteElementSpace& fes, int order)
+template <int Dim>
+bool SEMDofOrdering<Dim>::Fits(const FiniteElementSpace& fes) const
 {
-    Mesh* mesh = fes.GetMesh();
-    ne = mesh->GetNE();
-    ngll = order + 1;
-    field_type = FieldType::Vector;
-
-    const int ngll2 = ngll * ngll;
-    gather_map_x.SetSize(ne * ngll2);
-    gather_map_y.SetSize(ne * ngll2);
-
-    // Get lexicographic ordering (H1_QuadrilateralElement is a NodalFiniteElement)
-    H1_QuadrilateralElement quad_fe(order);
-    const Array<int>& lex_ref = quad_fe.GetLexicographicOrdering();
-
-    int dof = quad_fe.GetDof();
-
-    Array<int> dof_ids;
-    for (int e = 0; e < ne; e++) {
-        fes.GetElementVDofs(e, dof_ids);
-
-        for (int iy = 0; iy < ngll; iy++) {
-            for (int ix = 0; ix < ngll; ix++) {
-                int local_idx = (e * ngll + iy) * ngll + ix;
-                int lex_local = ix + iy * ngll;
-                int lex_x_idx = lex_ref[lex_local];
-                int lex_y_idx = lex_x_idx + dof;  // y-component offset by dof
-
-                gather_map_x[local_idx] = dof_ids[lex_x_idx];
-                gather_map_y[local_idx] = dof_ids[lex_y_idx];
-            }
-        }
-    }
-
-    // Enable device memory AFTER all data is written
-    // This ensures the first Read() call will sync host->device
-    gather_map_x.GetMemory().UseDevice(true);
-    gather_map_y.GetMemory().UseDevice(true);
-
-    // Force host→device sync for GPU builds
-    SyncToDevice();
+    return ne == fes.GetMesh()->GetNE() && ngll == SafeFESOrder(fes) + 1
+           && vdim == fes.GetVDim();
 }
 
-
-// =============================================================================
-// SEMDofOrdering3D Implementation
-// =============================================================================
-
-void SEMDofOrdering3D::ComputeScalar(const FiniteElementSpace& fes, int order)
-{
-    Mesh* mesh = fes.GetMesh();
-    ne = mesh->GetNE();
-    ngll = order + 1;
-    field_type = FieldType::Scalar;
-
-    const int ngll3 = ngll * ngll * ngll;
-    gather_map.SetSize(ne * ngll3);
-
-    // Get lexicographic ordering (H1_HexahedronElement is a NodalFiniteElement)
-    H1_HexahedronElement hex_fe(order);
-    const Array<int>& lex_ref = hex_fe.GetLexicographicOrdering();
-
-    Array<int> dof_ids;
-    for (int e = 0; e < ne; e++) {
-        fes.GetElementDofs(e, dof_ids);
-        for (int iz = 0; iz < ngll; iz++) {
-            for (int iy = 0; iy < ngll; iy++) {
-                for (int ix = 0; ix < ngll; ix++) {
-                    int local_idx = ((e * ngll + iz) * ngll + iy) * ngll + ix;
-                    int lex_local = (iz * ngll + iy) * ngll + ix;
-                    int lex_idx = lex_ref[lex_local];
-                    gather_map[local_idx] = dof_ids[lex_idx];
-                }
-            }
-        }
-    }
-
-    // Enable device memory AFTER all data is written
-    // This ensures the first Read() call will sync host->device
-    gather_map.GetMemory().UseDevice(true);
-
-    // Force host→device sync for GPU builds
-    SyncToDevice();
-}
-
-void SEMDofOrdering3D::ComputeVector(const FiniteElementSpace& fes, int order)
-{
-    Mesh* mesh = fes.GetMesh();
-    ne = mesh->GetNE();
-    ngll = order + 1;
-    field_type = FieldType::Vector;
-
-    const int ngll3 = ngll * ngll * ngll;
-    gather_map_x.SetSize(ne * ngll3);
-    gather_map_y.SetSize(ne * ngll3);
-    gather_map_z.SetSize(ne * ngll3);
-
-    // Get lexicographic ordering (H1_HexahedronElement is a NodalFiniteElement)
-    H1_HexahedronElement hex_fe(order);
-    const Array<int>& lex_ref = hex_fe.GetLexicographicOrdering();
-
-    int dof = hex_fe.GetDof();
-
-    Array<int> dof_ids;
-    for (int e = 0; e < ne; e++) {
-        fes.GetElementVDofs(e, dof_ids);
-
-        for (int iz = 0; iz < ngll; iz++) {
-            for (int iy = 0; iy < ngll; iy++) {
-                for (int ix = 0; ix < ngll; ix++) {
-                    int local_idx = ((e * ngll + iz) * ngll + iy) * ngll + ix;
-                    int lex_local = (iz * ngll + iy) * ngll + ix;
-                    int lex_x_idx = lex_ref[lex_local];
-                    int lex_y_idx = lex_x_idx + dof;
-                    int lex_z_idx = lex_x_idx + 2 * dof;
-
-                    gather_map_x[local_idx] = dof_ids[lex_x_idx];
-                    gather_map_y[local_idx] = dof_ids[lex_y_idx];
-                    gather_map_z[local_idx] = dof_ids[lex_z_idx];
-                }
-            }
-        }
-    }
-
-    // Enable device memory AFTER all data is written
-    // This ensures the first Read() call will sync host->device
-    gather_map_x.GetMemory().UseDevice(true);
-    gather_map_y.GetMemory().UseDevice(true);
-    gather_map_z.GetMemory().UseDevice(true);
-
-    // Force host→device sync for GPU builds
-    SyncToDevice();
-}
+template struct SEMDofOrdering<2>;
+template struct SEMDofOrdering<3>;
 
 }  // namespace SEM

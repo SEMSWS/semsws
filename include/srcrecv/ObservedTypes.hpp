@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file ObservedTypes.hpp
  * @brief Shared helpers for observed-data type strings and channel names.
@@ -17,40 +18,33 @@
 
 namespace SEM {
 
-// Channel names for the v2.0 HDF5 schema. SEMSWS uses one canonical short
-// form (YAML, HDF5, ASCII suffix derivation all share these strings).
-// Keep in sync with HDF5IOSchema.hpp.
+// Record keys of the observation file: the receiver type table's short form
+// (common/Types.hpp), which YAML, HDF5 and the ASCII/SU file names share.
 inline const char* ObservedChannelName(ReceiverType t) {
-    switch (t) {
-        case ReceiverType::Pressure:     return "PS";
-        case ReceiverType::Velocity:     return "VEL";
-        case ReceiverType::Displacement: return "DISP";
-        case ReceiverType::Acceleration: return "ACC";
-        default: break;
+    const ReceiverTypeInfo& info = ReceiverTypeInfoOf(t);
+    if (!info.recorded) {
+        MFEM_ABORT("ObservedChannelName: unsupported ReceiverType "
+                   << static_cast<int>(t));
     }
-    MFEM_ABORT("ObservedChannelName: unsupported ReceiverType "
-               << static_cast<int>(t));
-    return "";
+    return info.name;
 }
 
 inline ReceiverType ParseObservedType(const std::string& s) {
-    if (s == "PS")   return ReceiverType::Pressure;
-    if (s == "VEL")  return ReceiverType::Velocity;
-    if (s == "DISP") return ReceiverType::Displacement;
-    if (s == "ACC")  return ReceiverType::Acceleration;
+    const ReceiverTypeInfo* info = FindReceiverType(s);
+    if (info && info->recorded) return info->type;
     MFEM_ABORT("Unknown observed type: " << s
-               << " (valid: PS, VEL, DISP, ACC)");
+               << " (valid: " << RecordedReceiverTypeList(", ", true) << ")");
     return ReceiverType::Pressure;
 }
 
 inline bool IsVectorObservedType(ReceiverType t) {
-    return t == ReceiverType::Velocity
-        || t == ReceiverType::Displacement
-        || t == ReceiverType::Acceleration;
+    const ReceiverTypeInfo& info = ReceiverTypeInfoOf(t);
+    return info.recorded && info.components == ReceiverComponents::Vector;
 }
 
 inline bool IsScalarObservedType(ReceiverType t) {
-    return t == ReceiverType::Pressure;
+    const ReceiverTypeInfo& info = ReceiverTypeInfoOf(t);
+    return info.recorded && info.components == ReceiverComponents::Scalar;
 }
 
 }  // namespace SEM

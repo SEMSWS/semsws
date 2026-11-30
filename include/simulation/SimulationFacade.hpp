@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SimulationFacade.hpp
  * @brief Unified simulation interface composing all components
@@ -27,9 +28,11 @@
 #include <functional>
 #include <string>
 
+#include "simulation/ForwardSide.hpp"
 #include "simulation/SimulationComponents.hpp"
 #include "simulation/SimulationRunner.hpp"
 #include "simulation/SimulationIO.hpp"
+#include "simulation/Scales.hpp"
 #include "util/MemoryReport.hpp"
 
 #include "operator/OperatorFactory.hpp"
@@ -153,6 +156,9 @@ public:
     /// Setup material from loaded config
     DerivedType& SetupMaterialFromConfig();
 
+    /// Choose the units the time loop works in (simulation.scaling)
+    DerivedType& SetupScalesFromConfig();
+
     /// Setup operator from loaded config
     DerivedType& SetupOperatorFromConfig();
 
@@ -225,51 +231,62 @@ public:
     // =========================================================================
 
     /// Get current simulation state
-    const SimulationState& State() const { return runner_.State(); }
+    const SimulationState& State() const { return fwd_.runner.State(); }
 
     /// Get displacement field
-    ParGridFunction& Displacement() { return components_.U(); }
-    const ParGridFunction& Displacement() const { return components_.U(); }
+    ParGridFunction& Displacement() { return fwd_.comp.U(); }
+    const ParGridFunction& Displacement() const { return fwd_.comp.U(); }
 
     /// Get velocity field
-    ParGridFunction& Velocity() { return components_.V(); }
-    const ParGridFunction& Velocity() const { return components_.V(); }
+    ParGridFunction& Velocity() { return fwd_.comp.V(); }
+    const ParGridFunction& Velocity() const { return fwd_.comp.V(); }
 
     /// Get acceleration field
-    ParGridFunction& Acceleration() { return components_.A(); }
-    const ParGridFunction& Acceleration() const { return components_.A(); }
+    ParGridFunction& Acceleration() { return fwd_.comp.A(); }
+    const ParGridFunction& Acceleration() const { return fwd_.comp.A(); }
 
     /// Get mesh
-    ParMesh& Mesh() { return components_.Mesh(); }
-    const ParMesh& Mesh() const { return components_.Mesh(); }
+    ParMesh& Mesh() { return fwd_.comp.Mesh(); }
+    const ParMesh& Mesh() const { return fwd_.comp.Mesh(); }
 
     /// Get finite element space
-    ParFiniteElementSpace& FESpace() { return components_.FES(); }
-    const ParFiniteElementSpace& FESpace() const { return components_.FES(); }
+    ParFiniteElementSpace& FESpace() { return fwd_.comp.FES(); }
+    const ParFiniteElementSpace& FESpace() const { return fwd_.comp.FES(); }
 
     /// Get scalar finite element space
-    ParFiniteElementSpace& FESpaceScalar() { return components_.FESScalar(); }
-    const ParFiniteElementSpace& FESpaceScalar() const { return components_.FESScalar(); }
+    ParFiniteElementSpace& FESpaceScalar() { return fwd_.comp.FESScalar(); }
+    const ParFiniteElementSpace& FESpaceScalar() const { return fwd_.comp.FESScalar(); }
 
     /// Get wave operator
-    WaveOperator& Operator() { return *op_; }
-    const WaveOperator& Operator() const { return *op_; }
+    WaveOperator& Operator() { return *fwd_.op; }
+    const WaveOperator& Operator() const { return *fwd_.op; }
 
     /// Get time integrator
-    ExplicitTimeIntegrator& Integrator() { return *integrator_; }
-    const ExplicitTimeIntegrator& Integrator() const { return *integrator_; }
+    ExplicitTimeIntegrator& Integrator() { return *fwd_.integrator; }
+    const ExplicitTimeIntegrator& Integrator() const { return *fwd_.integrator; }
 
     /// Get source collection
-    PointSourceCollection& Sources() { return *sources_; }
-    const PointSourceCollection& Sources() const { return *sources_; }
+    PointSourceCollection& Sources() { return *fwd_.sources; }
+    const PointSourceCollection& Sources() const { return *fwd_.sources; }
 
     /// Get receiver array
-    ReceiverArray& Receivers() { return *receivers_; }
-    const ReceiverArray& Receivers() const { return *receivers_; }
+    ReceiverArray& Receivers() { return *fwd_.receivers; }
+    const ReceiverArray& Receivers() const { return *fwd_.receivers; }
 
     /// Get material
-    MaterialBase& Material() { return *material_; }
-    const MaterialBase& Material() const { return *material_; }
+    MaterialBase& Material() { return *fwd_.material; }
+    const MaterialBase& Material() const { return *fwd_.material; }
+
+    /// The units of the time loop; SI (all 1, disabled) unless scaling: auto.
+    const Scales& GetScales() const { return scales_; }
+
+    /**
+     * @brief Put u, v and a in SI (`to_si`) or back in the units of the time
+     *        loop. A no-op for an unscaled run. The units are powers of two,
+     *        so the round trip is exact; it lets an output read the state in
+     *        place rather than through a copy.
+     */
+    void ConvertState(bool to_si);
 
     /// Get configuration
     const YamlConfig& Config() const { return *config_; }
@@ -292,14 +309,6 @@ public:
      * @return true if CFL is satisfied, false if violated
      */
     bool CheckCFL(real_t cfl_factor, bool abort_on_violation = true);
-
-    /**
-     * @brief Get CFL-limited time step
-     *
-     * @param cfl_factor CFL safety factor (required from config)
-     * @return Maximum stable time step
-     */
-    real_t GetCFLTimeStep(real_t cfl_factor);
 
     // =========================================================================
     // Wavelength Sampling Check
@@ -330,16 +339,16 @@ public:
     // =========================================================================
 
     /// Get time step
-    real_t Dt() const { return runner_.Dt(); }
+    real_t Dt() const { return fwd_.runner.Dt(); }
 
     /// Get simulation start time t0
     real_t T0() const { return config_ ? config_->GetT0() : 0.0; }
 
     /// Get number of time steps
-    int NumSteps() const { return runner_.NumSteps(); }
+    int NumSteps() const { return fwd_.runner.NumSteps(); }
 
     /// Get polynomial order
-    int Order() const { return components_.Order(); }
+    int Order() const { return fwd_.comp.Order(); }
 
     // =========================================================================
     // MPI
@@ -387,27 +396,17 @@ public:
         return config_ ? config_->GetDevice() : "cpu";
     }
 
+    /// See SummaryPath: the coupled facade answers the same.
     std::string SummaryFile() const {
-        if (!config_) return "";
-        std::string summary = config_->GetSummaryFile();
-        if (summary.empty()) return "";
-        // If path is not absolute, prepend output directory
-        if (summary[0] != '/') {
-            std::string outdir = config_->GetOutputDirectory();
-            if (!outdir.empty() && outdir.back() != '/') {
-                outdir += '/';
-            }
-            return outdir + summary;
-        }
-        return summary;
+        return config_ ? SummaryPath(*config_) : std::string{};
     }
 
     int NumSources() const {
-        return sources_ ? sources_->NumSources() : 0;
+        return fwd_.sources ? fwd_.sources->NumSources() : 0;
     }
 
     int NumReceivers() const {
-        return receivers_ ? receivers_->NumReceivers() : 0;
+        return fwd_.receivers ? fwd_.receivers->NumReceivers() : 0;
     }
 
     std::string Name() const {
@@ -418,11 +417,11 @@ public:
     // Component Access (for advanced use)
     // =========================================================================
 
-    SimulationComponents<Dim>& Components() { return components_; }
-    const SimulationComponents<Dim>& Components() const { return components_; }
+    SimulationComponents<Dim>& Components() { return fwd_.comp; }
+    const SimulationComponents<Dim>& Components() const { return fwd_.comp; }
 
-    SimulationRunner<Dim>& Runner() { return runner_; }
-    const SimulationRunner<Dim>& Runner() const { return runner_; }
+    SimulationRunner<Dim>& Runner() { return fwd_.runner; }
+    const SimulationRunner<Dim>& Runner() const { return fwd_.runner; }
 
     SimulationIO<Dim>& IO() { return io_; }
     const SimulationIO<Dim>& IO() const { return io_; }
@@ -431,25 +430,28 @@ protected:
     // Internal helpers (implemented in SimulationFacadeSetup.cpp)
     void RecordReceivers();
 
+    /// The operator configuration for @a material with this run's
+    /// boundaries, sponge, ocean and units: what SetupOperatorFromConfig
+    /// builds the run's own with, and a finite-difference Born run its
+    /// perturbed one.
+    OperatorConfig OperatorConfigFor(const MaterialBase& material);
+
     // MPI
     MPI_Comm comm_;
     int rank_;
     int num_procs_;
 
-    // Components (owned, composed)
-    SimulationComponents<Dim> components_;
-    SimulationRunner<Dim> runner_;
+    // The one wave field: mesh, spaces, state, runner, material, operator,
+    // integrator, sources and receivers (ForwardSide, as the coupled run has
+    // two of)
+    ForwardSide<Dim> fwd_;
     SimulationIO<Dim> io_;
 
     // Configuration (owned)
     std::unique_ptr<YamlConfig> config_;
 
-    // Physics objects (owned by facade)
-    std::unique_ptr<MaterialBase> material_;
-    std::unique_ptr<WaveOperator> op_;
-    std::unique_ptr<ExplicitTimeIntegrator> integrator_;
-    std::unique_ptr<PointSourceCollection> sources_;
-    std::unique_ptr<ReceiverArray> receivers_;
+    // Units of the time loop (simulation.scaling)
+    Scales scales_;
 
     // Damping and viscoelasticity params
     DampingParams damping_;
@@ -472,22 +474,6 @@ protected:
 
 using SimulationFacade2D = SimulationFacade<2>;
 using SimulationFacade3D = SimulationFacade<3>;
-
-// =============================================================================
-// Utility Functions
-// =============================================================================
-
-/**
- * @brief Estimate CFL time step
- * @param h_min Minimum element size
- * @param v_max Maximum velocity
- * @param order Polynomial order
- * @param safety Safety factor (default 0.3)
- * @return Estimated stable time step
- */
-inline real_t EstimateCFL(real_t h_min, real_t v_max, int order, real_t safety = 0.3) {
-    return safety * h_min / (order * v_max);
-}
 
 }  // namespace SEM
 

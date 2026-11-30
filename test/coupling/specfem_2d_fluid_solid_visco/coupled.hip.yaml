@@ -43,7 +43,6 @@ boundary:
   dirichlet:
   - 1
   - 2
-  - 3
   - 4
 sources:
   list:

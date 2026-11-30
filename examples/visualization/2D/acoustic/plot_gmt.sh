@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # =============================================================================
 # GMT plot script for 2D acoustic visualization test
 #

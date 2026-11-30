@@ -1,14 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 First integration gate for the 2D fluid-solid coupled path.
 
 `CoupledSimulationFacade<2>` is instantiated by the build system, and every
 `if constexpr (Dim == 2)` branch in the facade/interface code is exercised
-only when a 2D YAML actually runs end-to-end. Before this test no such
-run existed — the 3D test suite validates only the <3> instantiation, so
-the 2D path was silently bit-rotting territory.
+only when a 2D YAML actually runs end-to-end.
 
-Test design mirrors `test_coupling_cross_domain.py` (the 3D Phase 3a
-direct-physics gate), but in 2D and with the analogous geometry:
+Test design mirrors `test_coupling_cross_domain.py` (the 3D direct-physics
+gate), but in 2D and with the analogous geometry:
 
     y = Lz   ┌─────────────┐
              │   SOLID     │   (attr=2)
@@ -31,8 +30,7 @@ Passing both sides proves every 2D branch in the coupled code path
 (Setup, FluidSolidInterface<2> with H1_SegmentElement faces, 2D
 operator factories, 2D source loader) is wired up and physically
 meaningful. It is intentionally NOT a quantitative SPECFEM2D
-comparison — the 2D vs SPECFEM2D reference is a separate, larger
-benchmark that can land once the basic path is smoke-tested here.
+comparison; that is a separate, larger benchmark.
 """
 
 from __future__ import annotations
@@ -44,6 +42,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+
+from mesher_probe import fluid_over_solid
+from conftest import sim_timeout  # noqa: E402
 
 
 TEST_DIR        = Path(__file__).parent
@@ -70,26 +71,8 @@ NT = 1200
 
 
 @pytest.fixture(scope="module")
-def probe_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "coupling_probe_facade",   # CMake build dir
-        build_dir / "bin" / "coupling_probe_facade",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"coupling_probe_facade not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
-
-
-@pytest.fixture(scope="module")
-def gmsh_available() -> None:
-    try:
-        import gmsh  # noqa: F401
-    except ImportError:
-        pytest.skip("gmsh python module not installed")
+def probe_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "coupling_probe_facade")
 
 
 def _write_yaml(yaml_path: Path, mesh_name: str) -> None:
@@ -130,7 +113,7 @@ def _write_yaml(yaml_path: Path, mesh_name: str) -> None:
             sides: []
             thickness: 0.0
             alpha: 0.0
-          dirichlet: [11, 12, 13]
+          dirichlet: [outer]
         sources:
           list:
             - id: 1
@@ -167,7 +150,7 @@ def _run(exe: Path, yaml_file: Path, np_procs: int, mpi_cmd: str,
     else:
         cmd = [mpi_cmd, "-np", str(np_procs), str(exe),
                "--config", str(yaml_file), "--dim", "2", "--run", *extra]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(300),
                           cwd=yaml_file.parent)
     assert proc.returncode == 0, (
         f"probe exited {proc.returncode} "
@@ -190,20 +173,16 @@ def _load_pressure_trace(outdir: Path) -> np.ndarray:
 
 
 @pytest.fixture(scope="module")
-def coupling_2d_runs(tmp_path_factory, probe_exe, gmsh_available,
+def coupling_2d_runs(tmp_path_factory, probe_exe, build_dir,
                      mpi_cmd, request):
     np_procs = int(request.config.getoption("--np"))
     keep = bool(request.config.getoption("--keep-results"))
     work = tmp_path_factory.mktemp("coupling_2d_smoke")
 
-    mesh_file = work / "probe.msh"
-    subprocess.run(
-        ["python3", str(GENERATE_SCRIPT),
-         "--output", str(mesh_file),
-         "--lx", str(LX), "--lz", str(LZ),
-         "--nx", "12", "--nz-half", "4"],
-        check=True, capture_output=True, text=True,
-    )
+    mesh_file = fluid_over_solid(build_dir, work, "coupling_2d_smok",
+                            lx=LX, ly=None, lz=LZ,
+                            nx=12, ny=None,
+                            nz_half=4)
 
     run_on  = work / "run_on"
     run_off = work / "run_off"

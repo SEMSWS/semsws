@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SimulationComponents.cpp
  * @brief Implementation of SimulationComponents template class
@@ -48,13 +49,16 @@ void SimulationComponents<Dim>::CreateFESpaces(int order, int vdim) {
     vdim_ = vdim;
 
     // Create FE collection (H1 continuous elements)
-    fec_ = std::make_unique<H1_FECollection>(order, Dim);
+    fec_ = std::make_unique<H1_FECollection>(order, Dim, BasisType::GaussLobatto);
 
     // Create vector FE space (vdim components)
     fes_ = std::make_unique<ParFiniteElementSpace>(mesh_.get(), fec_.get(), vdim);
 
-    // Create scalar FE space (for materials, etc.)
-    fes_scalar_ = std::make_unique<ParFiniteElementSpace>(mesh_.get(), fec_.get(), 1);
+    // Scalar FE space (for materials, etc.): the vector space itself when it
+    // is scalar already (acoustic), rather than a second identical copy.
+    if (vdim > 1) {
+        fes_scalar_ = std::make_unique<ParFiniteElementSpace>(mesh_.get(), fec_.get(), 1);
+    }
 
     // Create state vectors
     u_ = std::make_unique<ParGridFunction>(fes_.get());

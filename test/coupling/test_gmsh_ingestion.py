@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verify GMSH Physical Volume tags survive the SEMSWS/MFEM mesh pipeline as
 ParMesh::GetAttribute() values, and that ParSubMesh::CreateFromDomain
 correctly splits the parent mesh.
@@ -7,9 +8,11 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from conftest import sim_timeout  # noqa: E402
 
 
 TEST_DIR = Path(__file__).parent
@@ -29,18 +32,8 @@ def _parse_kv(stdout: str) -> dict[str, str]:
 
 
 @pytest.fixture(scope="module")
-def probe_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "coupling_probe_gmsh",   # CMake build dir
-        build_dir / "bin" / "coupling_probe_gmsh",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"coupling_probe_gmsh not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
+def probe_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "coupling_probe_gmsh")
 
 
 @pytest.fixture(scope="module")
@@ -56,7 +49,7 @@ def probe_mesh(tmp_path_factory, gmsh_available) -> tuple[Path, dict[str, int]]:
     work = tmp_path_factory.mktemp("coupling_probe_mesh")
     mesh_file = work / "probe.msh"
     proc = subprocess.run(
-        ["python3", str(GENERATE_SCRIPT), "--output", str(mesh_file)],
+        [sys.executable, str(GENERATE_SCRIPT), "--output", str(mesh_file)],
         capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0, (
@@ -78,7 +71,7 @@ def _run_probe(exe: Path, mesh: Path, np_procs: int, mpi_cmd: str) -> dict[str, 
         cmd = ["srun", "-n", str(np_procs), str(exe), "--mesh", str(mesh)]
     else:
         cmd = [mpi_cmd, "-np", str(np_procs), str(exe), "--mesh", str(mesh)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(120))
     assert proc.returncode == 0, (
         f"probe exited {proc.returncode}\ncmd: {' '.join(cmd)}\n"
         f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

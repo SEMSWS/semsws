@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Layout path-builder tests."""
 
 from __future__ import annotations
@@ -36,7 +37,11 @@ def test_shot_paths(tmp_path: Path):
     assert L.shot_dir(7) == tmp_path / "shots" / "shot_0007"
     assert L.shot_config(7) == tmp_path / "shots" / "shot_0007" / "config.yaml"
     assert L.shot_seismograms(7) == tmp_path / "shots" / "shot_0007" / "seismograms.h5"
-    assert L.shot_stdout(7) == tmp_path / "shots" / "shot_0007" / "stdout.log"
+    # The name the runner writes, which is not a bare `stdout.log`.
+    assert (L.shot_stdout(7) ==
+            tmp_path / "shots" / "shot_0007" / "shot_0007.stdout.log")
+    assert (L.shot_stderr(7) ==
+            tmp_path / "shots" / "shot_0007" / "shot_0007.stderr.log")
 
 
 def test_negative_shot_id_rejected():

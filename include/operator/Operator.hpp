@@ -1,11 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file Operator.hpp
  * @brief Umbrella header for modern wave operators
  *
  * This file provides a single include for all wave operator classes:
  * - WaveOperator: Base class for 2nd order time-dependent operators
- * - ElasticOperator2D/3D: Isotropic elastic wave operators
- * - AcousticOperator2D/3D: Acoustic wave operators
+ * - ElasticOperator<Dim>: Elastic wave operators
+ * - AcousticOperator<Dim>: Acoustic wave operators
  *
  * Key features:
  * - All data stored in MFEM Vectors (no raw pointer arrays)
@@ -16,7 +17,7 @@
  * Example usage:
  *   #include "Operator.hpp"
  *
- *   SEM::ElasticOperator2D op(fes, order, material);
+ *   SEM::ElasticOperator<2> op(fes, order, material);
  *   op.SetupMass()
  *     .SetupStiffness()
  *     .SetupSource(source);
@@ -36,12 +37,10 @@
 #include "operator/damping/CerjanABC.hpp"
 
 // Elastic operators
-#include "operator/elastic/ElasticityOperator2D.hpp"
-#include "operator/elastic/ElasticityOperator3D.hpp"
+#include "operator/elastic/ElasticOperator.hpp"
 
 // Acoustic operators
-#include "operator/acoustic/AcousticOperator2D.hpp"
-#include "operator/acoustic/AcousticOperator3D.hpp"
+#include "operator/acoustic/AcousticOperator.hpp"
 
 namespace SEM {
 

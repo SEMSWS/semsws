@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // observed_resampler_test — Lanczos / linear resampling accuracy.
 
 #include "srcrecv/ObservedResampler.hpp"
@@ -10,13 +11,7 @@
 using SEM::ObservedResampler;
 using SEM::real_t;
 
-#define REQUIRE(expr) do { \
-    if (!(expr)) { \
-        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
-        std::exit(1); \
-    } \
-} while (0)
-
+#include "Require.hpp"
 namespace {
 
 double RMSError(const std::vector<real_t>& a, const std::vector<real_t>& b,

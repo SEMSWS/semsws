@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Q → ∞ limit test for 3D viscoacoustic kernel.
 
@@ -28,7 +29,9 @@ import yaml
 TEST_ROOT = Path(__file__).parent.parent
 SCRIPTS_DIR = TEST_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
+sys.path.insert(0, str(TEST_ROOT))
 from compare_waveforms import read_sem_ascii  # noqa: E402
+from conftest import sim_timeout  # noqa: E402
 
 
 BASE_CONFIG = TEST_ROOT / "waveform" / "3D" / "acoustic_analytic" / "config.yaml"
@@ -94,8 +97,14 @@ def run_simulation(
     config: Path,
     mpi_cmd: str,
     cwd: Path,
-    timeout: int = 600,
+    timeout: int | None = None,
 ) -> tuple[bool, str]:
+    # The cap belongs with all the others, not in a default argument where a
+    # scan for hard-coded timeouts walks straight past it. On the cluster the
+    # CPU run spent 600.04 s here and was cut off; the GPU run was faster and
+    # passed, which read as a device-dependent failure and was not one.
+    if timeout is None:
+        timeout = sim_timeout(900)
     if mpi_cmd == "srun":
         cmd = ["srun", "-n", str(np_procs), str(executable),
                "--config", str(config)]

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Plot comparison of SPECFEM3D vs SEMSWS seismograms for paper."""
 
 import os

@@ -1,28 +1,34 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SEMVisco_IsotropicAcousticIntegrator.hpp
  * @brief Viscoacoustic (isotropic acoustic with attenuation) stiffness integrator for SEM
  *
  * Isotropic acoustic with Generalized Zener (SLS) attenuation.
- * Uses Newmark scheme for viscoacoustic attenuation.
  *
- * Wave equation (displacement potential):
- *   (1/κ_u) ∂²φ/∂t² = ∇·((1/ρ)∇φ) + Σᵢ eᵢ
+ * Wave equation (displacement potential), the bulk modulus relaxing:
+ *   (1/kappa(w)) d2phi/dt2 = R + F/kappa_U,   R = div((1/rho) grad phi) + interface
+ * which with kappa(w) = kappa_U r(w) is
+ *   (1/kappa_U) d2phi/dt2 = r(w) R + F = R - sum_l e_l + F,
+ *   e_l(new) = alpha_l e_l(old) + c_l (R(old) + R(new))     (Crank-Nicolson)
+ * at every local DOF, on the assembled R (RelaxAssembledRHS), after the
+ * medium's terms are in and before the source and the mass. The stiffness
+ * action itself (AddMultPA) is the lossless one: relaxing it alone would leave
+ * the fluid-solid interface out, and the fluid would have a complex density
+ * rather than a complex bulk modulus. The source is not relaxed: its time
+ * function is the moment the medium is driven with, as an elastic moment
+ * tensor's is (and as SPECFEM2D's viscoacoustic source is).
  *
- * Memory variable ODE:
- *   ∂eᵢ/∂t = -eᵢ/τ_σ,i + φᵢ × ∇²φ
- *
- * Newmark scheme:
- *   eᵢ = A² × eᵢ + B × (dot_e1 + A × dot_e1_old)
- *   where dot_e1 = stiffness operator output
+ * The strain coefficients c_l come from each GLL point's Q, as for a solid
+ * (GeneralizedZener), and go to the nodes as volume-weighted means.
  */
 
 #ifndef SEM_VISCO_ISOTROPIC_ACOUSTIC_INTEGRATOR_HPP
 #define SEM_VISCO_ISOTROPIC_ACOUSTIC_INTEGRATOR_HPP
 
 #include <mfem.hpp>
-#include "integ/core/SEMIntegratorBase.hpp"
+#include <utility>
+#include "integ/attenuation/SEMAttenuatingIntegrator.hpp"
 #include "integ/core/SEMKernelDispatch.hpp"
-#include "integ/attenuation/GeneralizedZener.hpp"
 
 namespace SEM {
 
@@ -30,218 +36,172 @@ namespace SEM {
 using namespace mfem;
 
 /**
- * @class SEMVisco_IsotropicAcousticIntegrator2D
- * @brief 2D Viscoacoustic stiffness integrator (Crank-Nicolson scheme)
+ * @class SEMVisco_IsotropicAcousticIntegrator
+ * @brief Viscoacoustic stiffness integrator (Crank-Nicolson scheme)
  */
-class SEMVisco_IsotropicAcousticIntegrator2D : public SEMIntegratorBase2D {
+template <int Dim>
+class SEMVisco_IsotropicAcousticIntegrator
+    : public SEMAttenuatingIntegrator<Dim, ViscoacousticMemory> {
 public:
     /**
-     * @brief Constructor with inverse density and kappa vectors
      * @param inv_rho Inverse density (1/ρ) per GLL point
-     * @param kappa Bulk modulus per GLL point (copied, will be modified with correction)
      *
-     * The kappa vector is copied internally and will be modified by EnableAttenuation()
-     * to apply the unrelaxed modulus correction.
+     * The bulk modulus is not the integrator's: it is in the mass, unrelaxed,
+     * and the memory relaxes the assembled right-hand side.
      */
-    SEMVisco_IsotropicAcousticIntegrator2D(const Vector& inv_rho, const Vector& kappa)
-        : inv_rho_vec_(inv_rho), kappa_vec_(kappa)
+    explicit SEMVisco_IsotropicAcousticIntegrator(Vector inv_rho)
+        : inv_rho_(std::move(inv_rho)) {}
+
+    /// Relax the assembled right-hand side `rhs` (the local DOFs, summed over
+    /// ranks) and advance the memory, in one pass.
+    void RelaxAssembledRHS(Vector& rhs, Vector* source = nullptr) override
     {
-        int n = inv_rho.Size();
-        material_params_.SetSize(2 * n);
-        material_params_.UseDevice(true);
-        inv_rho_vec_.UseDevice(true);
-        kappa_vec_.UseDevice(true);
-        // Don't copy yet - will be copied after EnableAttenuation applies correction
+        auto* memory = this->attenuation_.GetMemory();
+        if (!memory || transposed_) { return; }
+        if (memory->nodal_coeffs.Size() == 0) { BuildNodalCoeffs(*memory); }
+        RelaxNodes(*memory, rhs, source);
     }
 
-    /// Copy corrected inv_rho/kappa to material_params_ (call after EnableAttenuation)
-    void FinalizeMaterialParams() {
-        int n = inv_rho_vec_.Size();
-        real_t* data = material_params_.HostWrite();
-        const real_t* inv_rho = inv_rho_vec_.HostRead();
-        const real_t* k = kappa_vec_.HostRead();
-        for (int i = 0; i < n; i++) {
-            data[2*i + 0] = inv_rho[i];  // 1/rho
-            data[2*i + 1] = k[i];        // kappa (corrected)
-        }
-        // Force host→device sync for GPU builds
-        material_params_.Read();
+    /// The pass of RelaxAssembledRHS; public for nvcc.
+    static void RelaxNodes(ViscoacousticMemory<Dim>& memory, Vector& rhs,
+                           Vector* source = nullptr)
+    {
+        const int n = memory.NumNodes();
+        const int nu = memory.NumUnits();
+        MFEM_VERIFY(rhs.Size() == n, "viscoacoustic: the right-hand side has "
+                    << rhs.Size() << " entries, the memory " << n << " nodes");
+        const real_t* c = memory.nodal_coeffs.Read();
+        const real_t* alpha = memory.alpha.Read();
+        real_t* m = memory.State().ReadWrite();
+        real_t* r_old = m + static_cast<size_t>(nu) * n;
+        real_t* r = rhs.ReadWrite();
+        real_t* s = source ? source->ReadWrite() : nullptr;
+        mfem::forall(n, [=] MFEM_HOST_DEVICE (int i) {
+            const real_t drive = r_old[i] + r[i];
+            real_t sum = 0;
+            for (int l = 0; l < nu; l++) {
+                const size_t k = i + static_cast<size_t>(n) * l;
+                const real_t v = alpha[l] * m[k] + c[k] * drive;
+                m[k] = v;
+                sum += v;
+            }
+            r_old[i] = r[i];
+            r[i] -= sum;
+            if (s) { r[i] += s[i]; s[i] = 0; }
+        });
     }
 
-    ~SEMVisco_IsotropicAcousticIntegrator2D() override = default;
+    /// In an adjoint sweep the transpose: the stiffness reads r^T lambda,
+    /// and the assembled right-hand side is left alone.
+    void SetTransposed(bool on) override { transposed_ = on; }
 
-    // Set members from base class and compute DOF ordering for scalar field
+    /// Whether RelaxAssembledRHS acts in the steps that follow.
+    bool RelaxesAssembledRHS() const override
+    {
+        return this->attenuation_.GetMemory() && !transposed_;
+    }
+
+    /// The transposed memory's step, on the input `x` (local DOFs) into
+    /// `out`. With the memory holding xi,
+    ///     xi_l = alpha_l xi_l(later) - x,   out = x + sum_l c_l (xi_l + xi_l(later)),
+    /// which is the transpose of RelaxNodes' recursion run backward in time.
+    /// Public for nvcc.
+    static void RelaxInputNodes(ViscoacousticMemory<Dim>& memory, const Vector& x,
+                                Vector& out)
+    {
+        const int n = memory.NumNodes();
+        const int nu = memory.NumUnits();
+        MFEM_VERIFY(x.Size() == n, "viscoacoustic: the input has "
+                    << x.Size() << " entries, the memory " << n << " nodes");
+        out.SetSize(n);
+        out.UseDevice(true);
+        const real_t* c = memory.nodal_coeffs.Read();
+        const real_t* alpha = memory.alpha.Read();
+        real_t* xi = memory.State().ReadWrite();
+        const real_t* in = x.Read();
+        real_t* o = out.Write();
+        mfem::forall(n, [=] MFEM_HOST_DEVICE (int i) {
+            const real_t lam = in[i];
+            real_t sum = 0;
+            for (int l = 0; l < nu; l++) {
+                const size_t k = i + static_cast<size_t>(n) * l;
+                const real_t v = alpha[l] * xi[k] - lam;
+                sum += c[k] * (v + xi[k]);
+                xi[k] = v;
+            }
+            o[i] = lam + sum;
+        });
+    }
+
+    /// Build the nodes' coefficients from the points' now, outside any time
+    /// loop: after EnableAttenuation, and again after the points' are
+    /// rescaled (a Born perturbation). RelaxAssembledRHS builds them itself
+    /// if this was never called.
+    void PrepareRelaxation()
+    {
+        if (auto* memory = this->attenuation_.GetMemory()) { BuildNodalCoeffs(*memory); }
+    }
+
+    /// The nodes' strain coefficients from the points' (NodalMeans).
+    void BuildNodalCoeffs(ViscoacousticMemory<Dim>& memory) const
+    {
+        MFEM_VERIFY(pfes_ && pfes_->GetVSize() == memory.NumNodes(),
+                    "viscoacoustic: no parallel space; AssemblePA first");
+        Vector vol;
+        NodalMeans(*pfes_, this->dofs_->gather_map.HostRead(), GllMeasure(*this->geom_),
+                   memory.coeffs_packed.HostRead(), memory.NumUnits(),
+                   memory.nodal_coeffs, vol);
+        memory.nodal_coeffs.UseDevice(true);
+        memory.nodal_coeffs.Read();
+    }
+
+    /// The kernel reads 1/rho only through the flux metric, so the metric
+    /// is built here, once the geometry exists, and 1/rho is let go.
     void AssemblePA(const FiniteElementSpace &fes) override {
-        SEMIntegratorBase2D::AssemblePA(fes);
-        dofs_.ComputeScalar(fes, order_);
+        SEMIntegratorBase<Dim>::AssemblePA(fes);
+        n_nodes_ = fes.GetVSize();
+        pfes_ = dynamic_cast<const ParFiniteElementSpace*>(&fes);
+        if (metric_.Size() == 0) {
+            AcousticFluxMetric(*this->geom_, inv_rho_, metric_);
+            inv_rho_.Destroy();
+        }
     }
 
-    //For the reason of vectorization, using the macro dispatch here,
-    //huge switch codes are generated for different orders....
-    //This is the definition and declaration to call the AddMultPA_Visco_Opt kernel declared below.
+    /// Dispatch to the order's kernel: the number of GLL points is a template
+    /// parameter there, for vectorization.
     void AddMultPA(const Vector &x, Vector &y) const override {
-        SEM_DISPATCH_NGLL(ngll_, AddMultPA_Visco_Opt, x, y);
+        auto* memory = this->attenuation_.GetMemory();
+        if (!transposed_ || !memory) {
+            SEM_DISPATCH_NGLL_DIM(Dim, this->ngll_, this->template AddMultPA_Visco_Opt, x, y);
+            return;
+        }
+        if (memory->nodal_coeffs.Size() == 0) { BuildNodalCoeffs(*memory); }
+        RelaxInputNodes(*memory, x, relaxed_);
+        SEM_DISPATCH_NGLL_DIM(Dim, this->ngll_, this->template AddMultPA_Visco_Opt,
+                              relaxed_, y);
     }
 
-    /// Get attenuation model
-    GeneralizedZenerAcoustic2D& GetAttenuation() { return attenuation_; }
-    const GeneralizedZenerAcoustic2D& GetAttenuation() const { return attenuation_; }
-
-    /// Check if attenuation is enabled
-    bool HasAttenuation() const { return attenuation_.HasAttenuation(); }
-
-    // =========================================================================
-    // Attenuation interface (override from base class)
-    // =========================================================================
-
-    bool HasAttenuationModel() const override { return HasAttenuation(); }
-
-    void ResetAttenuationState() override { attenuation_.Reset(); }
-
-    const Vector& GetMaterialParams() const { return material_params_; }
-
-    /// material_params_ is stored in comp->ix->iy->e order for GPU coalesced access
-    /// This view is just a convenient wrapper to access the data using (comp, ix, iy, e) indexing,
-    /// otherwise need to use like ic + 2*(ix + ngll*(iy + ngll*e)) to access the data in the kernel
-    /// Component 0 = inv_rho (1/ρ), Component 1 = kappa (bulk modulus, corrected)
-    auto ViewMaterialParams() const {
-        return Reshape(material_params_.Read(), 2, ngll_, ngll_, ne_);
-    }
-
-    /// Get kappa vector (for passing to EnableAttenuation)
-    Vector& KappaVec() { return kappa_vec_; }
-
-    size_t MemoryUsage() const override {
-        return SEMIntegratorBase2D::MemoryUsage() +
-               material_params_.Size() * sizeof(real_t) +
-               inv_rho_vec_.Size() * sizeof(real_t) +
-               kappa_vec_.Size() * sizeof(real_t) +
-               attenuation_.MemoryUsage();
-    }
-
-    // Kernel methods (public for CUDA extended lambda)
-    // This will be called by AddMultPA with macro dispatch for different NGLL values, and the actual implementation will be in the .cpp file.
+    // Kernels in integ/kernels/ (public for CUDA extended lambda)
     template<int NGLL>
     void AddMultPA_Visco_Opt(const Vector &x, Vector &y) const;
 
 protected:
-    Vector material_params_;           ///< Packed [inv_rho, kappa] per GLL point
-    Vector inv_rho_vec_;               ///< Inverse density (1/ρ)
-    Vector kappa_vec_;                 ///< Bulk modulus (modified by EnableAttenuation)
-    GeneralizedZenerAcoustic2D attenuation_;
-};
+    Vector inv_rho_;   ///< 1/rho per GLL point, until AssemblePA builds the metric
+    Vector metric_;    ///< detJ (1/rho) invJ invJ^T per GLL point (AcousticFluxMetric)
+    const ParFiniteElementSpace* pfes_ = nullptr;  ///< for BuildNodalCoeffs
+    bool transposed_ = false;   ///< SetTransposed
+    mutable Vector relaxed_;    ///< r^T lambda, the transposed stiffness input
+    int n_nodes_ = 0;
 
-
-
-
-
-
-
-
-
-/**
- * @class SEMVisco_IsotropicAcousticIntegrator3D
- * @brief 3D Viscoacoustic stiffness integrator (Crank-Nicolson scheme)
- */
-class SEMVisco_IsotropicAcousticIntegrator3D : public SEMIntegratorBase3D {
 public:
-    /**
-     * @brief Constructor with inverse density and kappa vectors
-     * @param inv_rho Inverse density (1/ρ) per GLL point
-     * @param kappa Bulk modulus per GLL point (copied, will be modified with correction)
-     *
-     * The kappa vector is copied internally and will be modified by EnableAttenuation()
-     * to apply the unrelaxed modulus correction.
-     */
-    SEMVisco_IsotropicAcousticIntegrator3D(const Vector& inv_rho, const Vector& kappa)
-        : inv_rho_vec_(inv_rho), kappa_vec_(kappa)
-    {
-        int n = inv_rho.Size();
-        material_params_.SetSize(2 * n);
-        material_params_.UseDevice(true);
-        inv_rho_vec_.UseDevice(true);
-        kappa_vec_.UseDevice(true);
-        // Don't copy yet - will be copied after EnableAttenuation applies correction
-    }
-
-    /// Copy corrected inv_rho/kappa to material_params_ (call after EnableAttenuation)
-    void FinalizeMaterialParams() {
-        int n = inv_rho_vec_.Size();
-        real_t* data = material_params_.HostWrite();
-        const real_t* inv_rho = inv_rho_vec_.HostRead();
-        const real_t* k = kappa_vec_.HostRead();
-        for (int i = 0; i < n; i++) {
-            data[2*i + 0] = inv_rho[i];  // 1/rho
-            data[2*i + 1] = k[i];        // kappa (corrected)
-        }
-        // Force host→device sync for GPU builds
-        material_params_.Read();
-    }
-
-    ~SEMVisco_IsotropicAcousticIntegrator3D() override = default;
-
-    //Set members from base class and compute DOF ordering for scalar field  
-    void AssemblePA(const FiniteElementSpace &fes) override {
-        SEMIntegratorBase3D::AssemblePA(fes);
-        dofs_.ComputeScalar(fes, order_);
-    }
-
-    //For the reason of vectorization, using the macro dispatch here,
-    //huge switch codes are generated for different orders....
-    //This is the definition and declaration to call the AddMultPA_Visco_Opt kernel declared below.
-    void AddMultPA(const Vector &x, Vector &y) const override {
-        SEM_DISPATCH_NGLL_3D(ngll_, AddMultPA_Visco_Opt, x, y);
-    }
-
-    /// Get attenuation model
-    GeneralizedZenerAcoustic3D& GetAttenuation() { return attenuation_; }
-    const GeneralizedZenerAcoustic3D& GetAttenuation() const { return attenuation_; }
-
-    /// Check if attenuation is enabled
-    bool HasAttenuation() const { return attenuation_.HasAttenuation(); }
-
-    // =========================================================================
-    // Attenuation interface (override from base class)
-    // =========================================================================
-
-    bool HasAttenuationModel() const override { return HasAttenuation(); }
-
-    void ResetAttenuationState() override { attenuation_.Reset(); }
-
-    const Vector& GetMaterialParams() const { return material_params_; }
-
-    /// View for material params [2, ngll, ngll, ngll, ne] - access: params(comp, ix, iy, iz, e)
-    /// Component 0 = inv_rho (1/ρ), Component 1 = kappa (bulk modulus, corrected)
-    /// material_params_ is stored in comp->ix->iy->iz->e order for GPU coalesced access
-    /// This view is just a convenient wrapper to access the data using (comp, ix, iy, iz, e) indexing, 
-    /// otherwise need to use like ic + 2*(ix + ngll*(iy + ngll*(iz + ngll*e))) to access the data in the kernel
-    auto ViewMaterialParams() const {
-        return Reshape(material_params_.Read(), 2, ngll_, ngll_, ngll_, ne_);
-    }
-
-    /// Get kappa vector (for passing to EnableAttenuation)
-    Vector& KappaVec() { return kappa_vec_; }
-
-    size_t MemoryUsage() const override {
-        return SEMIntegratorBase3D::MemoryUsage() +
-               material_params_.Size() * sizeof(real_t) +
-               inv_rho_vec_.Size() * sizeof(real_t) +
-               kappa_vec_.Size() * sizeof(real_t) +
-               attenuation_.MemoryUsage();
-    }
-
-    // Kernel methods (public for CUDA extended lambda)
-    // This will be called by AddMultPA with macro dispatch for different NGLL values, and the actual implementation will be in the .cpp file.
-    template<int NGLL>
-    void AddMultPA_Visco_Opt(const Vector &x, Vector &y) const;
-
-protected:
-    Vector material_params_;           ///< Packed [inv_rho, kappa] per GLL point
-    Vector inv_rho_vec_;               ///< Inverse density (1/ρ)
-    Vector kappa_vec_;                 ///< Bulk modulus (modified by EnableAttenuation)
-    GeneralizedZenerAcoustic3D attenuation_;
+    /// Local DOFs of the space, the size of the memory; after AssemblePA.
+    int NumNodes() const { return n_nodes_; }
 };
 
+SEM_DECLARE_KERNELS(SEMVisco_IsotropicAcousticIntegrator, AddMultPA_Visco_Opt)
+
+using SEMVisco_IsotropicAcousticIntegrator2D = SEMVisco_IsotropicAcousticIntegrator<2>;
+using SEMVisco_IsotropicAcousticIntegrator3D = SEMVisco_IsotropicAcousticIntegrator<3>;
 
 }  // namespace SEM
 

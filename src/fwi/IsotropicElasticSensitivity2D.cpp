@@ -1,23 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file IsotropicElasticSensitivity2D.cpp
  * @brief Hand-written sensitivity kernel for 2D isotropic elastic media.
  *
  * See the header for the math. Implementation follows the acoustic hand
- * version (4-phase tensor-product kernel with shared memory, one
+ * version (3-phase tensor-product kernel with shared memory, one
  * `AccumulateKernel<NGLL>` doing everything), but with vector (u_x, u_y)
  * gathers, the divergence + full strain contractions, and a scalar
- * ρ-path (ü · λ^*) instead of the Laplacian form.
+ * ρ-path (ü · λ^*) instead of the acoustic gradient-product form.
  *
- * Save() applies the chain rule (λ, μ, ρ) → (Vp, Vs, ρ) so the BP output
+ * Save() applies the material's chain rule (λ, μ, ρ) → (Vp, Vs, ρ) so the BP output
  * is directly consumable by downstream tools (sem_viz, etc).
  */
 
 #include "fwi/IsotropicElasticSensitivity2D.hpp"
+#include "fwi/ElasticMemorySensitivity.hpp"
 #include "util/FESOrder.hpp"
 #include "integ/core/SEMKernelDispatch.hpp"
+#include "integ/core/SEMElementGradient.hpp"
 #include "common/GpuMacros.hpp"
 #include <mfem.hpp>
-#include "io/ADIOS2IO.hpp"
+#include "material/ADIOS2IO.hpp"
+#include "material/attenuation/ConstantQFit.hpp"
+
+#include <type_traits>
+#include <vector>
 
 #include <cmath>
 #include <iomanip>
@@ -31,12 +38,9 @@ namespace SEM {
 
 IsotropicElasticSensitivity2D::IsotropicElasticSensitivity2D(
     ParFiniteElementSpace& fes,
-    const MaterialField& lambda,
-    const MaterialField& mu,
-    const MaterialField& rho,
-    const MaterialField* c_kappa,
-    const MaterialField* c_mu)
-    : fes_(&fes)
+    const IsotropicElasticMaterial& material,
+    bool q_kernel)
+    : material_(material), fes_(&fes)
 {
     const int order = SafeFESOrder(fes);
     ngll_ = order + 1;
@@ -44,29 +48,23 @@ IsotropicElasticSensitivity2D::IsotropicElasticSensitivity2D(
 
     const int total_gll = ngll_ * ngll_ * ne_;
 
-    // Geometry + DOF ordering — vector version, exposes both
-    // gather_map_x and gather_map_y on the vdim=2 space.
-    geom_.Compute(fes);
-    dofs_.ComputeVector(fes, order);
-    geom_.EnableDevice();
-    geom_.SyncToDevice();
-    dofs_.EnableDevice();
-    dofs_.SyncToDevice();
+    // Geometry + DOF ordering — vector version: the x map and the
+    // component offset on the vdim=2 space.
+    geom_ = SharedGeometry(fes, own_geom_);
+    dofs_ = SharedDofs(fes, own_dofs_);
 
     auto alloc_dev = [&](Vector& v) {
         v.SetSize(total_gll);
         v.UseDevice(true);
     };
 
-    alloc_dev(rho_);
-    alloc_dev(coeff_vp_);
-    alloc_dev(coeff_vs_mu_);
-    alloc_dev(coeff_vs_lam_);
-    InitCoefficients(lambda, mu, rho, c_kappa, c_mu);
 
     alloc_dev(k_lambda_); k_lambda_ = 0.0;
     alloc_dev(k_mu_);     k_mu_     = 0.0;
     alloc_dev(k_rho_);    k_rho_    = 0.0;
+
+    has_q_ = q_kernel && material.HasAttenuation() && material.UnrelaxedCorrectionKappa();
+    if (has_q_) { InitQCoefficients(); }
 
     alloc_dev(h_lambda_); h_lambda_ = 0.0;
     alloc_dev(h_mu_);     h_mu_     = 0.0;
@@ -74,64 +72,44 @@ IsotropicElasticSensitivity2D::IsotropicElasticSensitivity2D(
 }
 
 // =============================================================================
-// InitCoefficients
+// InitQCoefficients — the Q-derivative tables
+//
+// Two things are cached here, both pure functions of Q (see
+// Q_KERNEL.md section 2 for why nothing else in the recursion
+// carries Q):
+//
+//   coeff_q*      dU/d(1/Q) * M_user, the Save-time factor on the moduli
+//                 kernels. This is the term published Q kernels omit.
+//   q_ratio_*     r_l = (dsc_l/deps)/sc_l per relaxation unit. sc_l =
+//                 strain_coeff_l * norm_factor_l and only norm_factor carries
+//                 Q, so the ratio reduces to (dnorm_l/deps)/norm_l -- no dt,
+//                 no strain_coeff, and no division by anything O(1/Q) at
+//                 accumulation time -- stored with the memory coupling folded
+//                 in (κ_U, 2 μ_U) by InitElasticQTables.
+//
+// The fit band matches ApplyAttenuationCorrection: [0.1 f0, 10 f0].
 // =============================================================================
 
-void IsotropicElasticSensitivity2D::InitCoefficients(
-    const MaterialField& lambda,
-    const MaterialField& mu,
-    const MaterialField& rho,
-    const MaterialField* c_kappa,
-    const MaterialField* c_mu)
+void IsotropicElasticSensitivity2D::InitQCoefficients()
 {
+    n_units_ = material_.AttenuationNumUnits();
     const int total_gll = ngll_ * ngll_ * ne_;
 
-    const real_t* d_lam = lambda.Read();
-    const real_t* d_mu  = mu.Read();
-    const real_t* d_rho = rho.Read();
-    const real_t* d_ck  = c_kappa ? c_kappa->Read() : nullptr;
-    const real_t* d_cm  = c_mu    ? c_mu->Read()    : nullptr;
-    real_t* d_rho_out       = rho_.Write();
-    real_t* d_coeff_vp      = coeff_vp_.Write();
-    real_t* d_coeff_vs_mu   = coeff_vs_mu_.Write();
-    real_t* d_coeff_vs_lam  = coeff_vs_lam_.Write();
+    k_qkappa_.SetSize(total_gll); k_qkappa_.UseDevice(true); k_qkappa_ = 0.0;
+    k_qmu_.SetSize(total_gll);    k_qmu_.UseDevice(true);    k_qmu_    = 0.0;
 
-    mfem::forall(total_gll, [=] MFEM_HOST_DEVICE (int i) {
-        const real_t lam_u = d_lam[i];          // unrelaxed if viscoelastic
-        const real_t mu_u  = d_mu[i];
-        const real_t r     = d_rho[i];
-        const real_t ck    = d_ck ? d_ck[i] : 1.0;
-        const real_t cm    = d_cm ? d_cm[i] : 1.0;
-        // User-facing moduli (inverse of the unrelaxed correction).
-        const real_t mu_user  = mu_u / cm;
-        // Plane-strain 2D: κ = λ + μ. λ_user = κ_user − μ_user = κ_u/c_κ − μ_u/c_μ.
-        const real_t kappa_u  = lam_u + mu_u;
-        const real_t lam_user = kappa_u / ck - mu_user;
-        const real_t vp = sqrt((lam_user + 2.0 * mu_user) / r);
-        const real_t vs = sqrt(mu_user / r);
-        d_rho_out[i]       = r;
-        // Save-time chain rule — SLS visco-elastic uses the PURE ELASTIC form.
-        //
-        // Naively one would chain through the stored-modulus perturbation:
-        //   dJ/dVp_user = dJ/dλ_u · dλ_u/dVp_user = K_λu · 2·c_κ·ρ·Vp
-        // but this double-counts the unrelaxed correction. The SLS memory
-        // variables enforce that the wavefield's EFFECTIVE modulus at the
-        // reference frequency f0 equals the user-facing κ_user (by Q-fit
-        // construction), so the accumulated `(∇·u_fwd)(∇·u_adj)·dt` kernel
-        // is physically the sensitivity to λ_user, not λ_u. Chain rule:
-        //   K_Vp = 2·ρ·Vp_user   · K_λ
-        //   K_Vs = 2·ρ·Vs_user   · K_μ − 4·ρ·Vs_user · K_λ    (pure elastic)
-        // c_κ, c_μ still appear when reconstructing Vp_user, Vs_user from
-        // the stored (unrelaxed) moduli above, but they must NOT multiply
-        // the Save-time coefficients. Validated numerically: 2D elastic
-        // slope=1 at Q=9999, Q=20/20, and Q=30/20 cases.
-        // (Pure elastic: ck==cm==1, so the old and new formulas coincide.)
-        (void)ck; (void)cm;
-        d_coeff_vp[i]      = 2.0 * r * vp;
-        d_coeff_vs_mu[i]   = 2.0 * r * vs;
-        d_coeff_vs_lam[i]  = -4.0 * r * vs;
-    });
+    // Both stored moduli are unrelaxed; kappa = lambda + mu in 2D.
+    const real_t* lam_d = material_.Lambda().Data().HostRead();
+    const real_t* mu_d  = material_.Mu().Data().HostRead();
+    std::vector<real_t> kappa_u(total_gll);
+    for (int i = 0; i < total_gll; ++i) { kappa_u[i] = lam_d[i] + mu_d[i]; }
+    InitElasticQTables<2>(total_gll, n_units_, material_.AttenuationF0(), kappa_u.data(), mu_d,
+                          material_.UnrelaxedCorrectionKappa()->Data().HostRead(),
+                          material_.UnrelaxedCorrectionMu()->Data().HostRead(),
+                          material_.Qkappa().Data().HostRead(), material_.Qmu().Data().HostRead(),
+                          coeff_qk_, coeff_qm_, q_ratio_kappa_, q_ratio_mu_);
 }
+
 
 // =============================================================================
 // Reset / ResetHessian
@@ -141,6 +119,10 @@ void IsotropicElasticSensitivity2D::Reset() {
     k_lambda_ = 0.0;
     k_mu_     = 0.0;
     k_rho_    = 0.0;
+    if (has_q_) {
+        k_qkappa_ = 0.0;
+        k_qmu_    = 0.0;
+    }
 }
 
 void IsotropicElasticSensitivity2D::ResetHessian() {
@@ -149,15 +131,35 @@ void IsotropicElasticSensitivity2D::ResetHessian() {
     h_rho_    = 0.0;
 }
 
+void IsotropicElasticSensitivity2D::DropHessian() {
+    hessian_ = false;
+    h_lambda_.Destroy();
+    h_mu_.Destroy();
+    h_rho_.Destroy();
+}
+
 // =============================================================================
 // Accumulate (dispatch to NGLL-specialized GPU kernel)
 // =============================================================================
 
 void IsotropicElasticSensitivity2D::Accumulate(
     const Vector& fwd_u, const Vector& fwd_a,
-    const Vector& adj_u, real_t dt)
+    const Vector& adj_u, real_t dt, const AttenuationFields* att)
 {
-    SEM_DISPATCH_NGLL(ngll_, AccumulateKernel, fwd_u, fwd_a, adj_u, dt);
+    // State is [M_packed (3*ngll^2*ne*n_units) | strain_old (3*ngll^2*ne)];
+    // no larger than one field means no memory state.
+    const int per_field = 3 * ngll_ * ngll_ * ne_;
+    if (att && att->fwd_mem.Size() > per_field) {
+        MFEM_VERIFY(att->fwd_mem.Size() % per_field == 0,
+                    "IsotropicElasticSensitivity2D: attenuation state of "
+                    << att->fwd_mem.Size() << " does not match 3*ngll^2*ne*(n_units+1) "
+                    << "with ngll=" << ngll_ << " ne=" << ne_);
+        SEM_DISPATCH_NGLL(ngll_, AccumulateKernel, fwd_u, fwd_a, adj_u, dt, att,
+                          std::true_type{});
+    } else {
+        SEM_DISPATCH_NGLL(ngll_, AccumulateKernel, fwd_u, fwd_a, adj_u, dt, nullptr,
+                          std::false_type{});
+    }
 }
 
 // =============================================================================
@@ -165,16 +167,42 @@ void IsotropicElasticSensitivity2D::Accumulate(
 //
 //   K_λ += -(∇·u)(∇·λ^*) · dt
 //   K_μ += -2 ε(u):ε(λ^*) · dt
-//   K_ρ += -(u_ẍ·λ^*_x + u_ÿ·λ^*_y) · dt
+//   K_ρ += -(u_ẍ·λ^*_x + u_ÿ·λ^*_y) · dt
 //
 // Plus the pseudo-Hessian forward-illumination counterparts.
+//
+// With attenuation, the memory term the moduli kernels were missing, from the
+// same element pass. Under attenuation the stress is
+//   sigma_xx = kappa*ekk + 2*mu*d11 - sum_l (kappa*m1_l + mu*m2_l)
+// so kappa multiplies BOTH ekk and -sum_l m1_l, and
+//   d sigma / d lambda = ekk - sum_l m1_l          (kappa = lambda + mu in 2D)
+// The terms above only ever form `ekk`, i.e. `div_u`. The correction is
+// therefore
+//   K_lambda += (sum_l m1_l) * div(adjoint) * dt
+// which exactly cancels the missing piece of `-(ekk - sum m1) * div_l * dt`.
+//
+// The mu path needs the deviatoric memory components as well. Decomposing the
+// contraction that the kernels actually integrate, with ekk*, d11*, d12* the
+// adjoint volumetric and deviatoric strains,
+//   sigma:eps* = kappa (ekk - sum m1) ekk*
+//              + 2 mu (2 d11 - sum m2) d11* + 2 mu (2 d12 - sum m3) d12*
+// so, at kappa = lambda + mu,
+//   d/d lambda = (ekk - sum m1) ekk*
+//   d/d mu     = (ekk - sum m1) ekk* + 2(2 d11 - sum m2) d11*
+//                                    + 2(2 d12 - sum m3) d12*
+// The m = 0 part of the second line is ekk ekk* + 4 d11 d11* + 4 d12 d12*,
+// which is exactly the `2 eps:eps` formed above, so only the memory sums are
+// added. The adjoint they contract against is `att->adj_p` (AttenuationFields),
+// the step's own: the stress of step n reads the memory of step n, so M^n
+// pairs with lambda^n. The forward gradient is the one already formed.
 // =============================================================================
 
-template <int NGLL>
+template <int NGLL, class Att>
 void IsotropicElasticSensitivity2D::AccumulateKernel(
     const Vector& fwd_u, const Vector& fwd_a,
-    const Vector& adj_u, real_t dt)
+    const Vector& adj_u, real_t dt, const AttenuationFields* att, Att)
 {
+    constexpr bool ATT = Att::value;
     const int ne = ne_;
 
     const real_t* d_fwd_u = fwd_u.Read();
@@ -184,40 +212,70 @@ void IsotropicElasticSensitivity2D::AccumulateKernel(
     real_t* d_k_lambda = k_lambda_.ReadWrite();
     real_t* d_k_mu     = k_mu_.ReadWrite();
     real_t* d_k_rho    = k_rho_.ReadWrite();
-    real_t* d_h_lambda = h_lambda_.ReadWrite();
-    real_t* d_h_mu     = h_mu_.ReadWrite();
-    real_t* d_h_rho    = h_rho_.ReadWrite();
+    real_t* d_h_lambda = hessian_ ? h_lambda_.ReadWrite() : nullptr;
+    real_t* d_h_mu     = hessian_ ? h_mu_.ReadWrite() : nullptr;
+    real_t* d_h_rho    = hessian_ ? h_rho_.ReadWrite() : nullptr;
 
-    auto gmap_x = dofs_.ViewGatherMapX();
-    auto gmap_y = dofs_.ViewGatherMapY();
-    auto invJP  = geom_.ViewInvJPacked();
-    auto dshape = geom_.ViewDShape();
+    // The memory state, [3, ngll, ngll, ne, n_units], and the step's adjoint.
+    // Q kernels, memory-constraint part (Q_KERNEL.md section 5):
+    //   dJ/deps += dt * sum_l r_l * < D N_l, e(u) >
+    // with D already folded into r_l at setup. N is the adjoint memory the
+    // sweep carries, at the same step as e(u).
+    const int n_units = ATT ? att->fwd_mem.Size() / (3 * NGLL * NGLL * ne) - 1 : 0;
+    const real_t* d_adj_p = ATT ? att->adj_p.Read() : nullptr;
+    const bool do_q = ATT && has_q_ && att->adj_mem.Size() == att->fwd_mem.Size()
+                      && n_units == n_units_;
+    const ElasticMemorySensitivity2D mem_sens{
+        ATT ? att->fwd_mem.Read() : nullptr,
+        do_q ? att->adj_mem.Read() : nullptr,
+        do_q ? q_ratio_kappa_.Read() : nullptr,
+        do_q ? q_ratio_mu_.Read() : nullptr,
+        d_k_lambda, d_k_mu,
+        do_q ? k_qkappa_.ReadWrite() : nullptr,
+        do_q ? k_qmu_.ReadWrite() : nullptr,
+        n_units, 3 * NGLL * NGLL * ne};
+
+    auto gmap = dofs_->ViewGatherMap();
+    const int off_y = dofs_->ComponentOffset();
+    auto invJP  = geom_->ViewInvJPacked();
+    auto dshape = geom_->ViewDShape();
 
     mfem::forall_2D(ne, NGLL, NGLL, [=] MFEM_HOST_DEVICE (int ei)
     {
+        // Every variable the attenuation branches read is named here, outside
+        // them: nvcc refuses an extended lambda's first capture of a variable
+        // inside an `if constexpr`. Naming one generates no code.
+        (void)d_adj_p; (void)mem_sens;
+
         // ---- Shared memory ---------------------------------------------------
         MFEM_SHARED real_t s_ux[NGLL][NGLL];
         MFEM_SHARED real_t s_uy[NGLL][NGLL];
         MFEM_SHARED real_t s_lx[NGLL][NGLL];
         MFEM_SHARED real_t s_ly[NGLL][NGLL];
-        MFEM_SHARED real_t s_hprime[NGLL][NGLL];
+        MFEM_SHARED real_t s_px[Att::value ? NGLL : 1][NGLL];
+        MFEM_SHARED real_t s_py[Att::value ? NGLL : 1][NGLL];
+        MFEM_SHARED real_t s_dshape[NGLL][NGLL];
 
         // ---- Phase 1: basis derivatives -------------------------------------
         if (MFEM_THREAD_ID(y) == 0) {
             MFEM_FOREACH_THREAD(ix, x, NGLL) {
-                for (int k = 0; k < NGLL; ++k) s_hprime[ix][k] = dshape(k, ix);
+                for (int k = 0; k < NGLL; ++k) s_dshape[ix][k] = dshape(k, ix);
             }
         }
 
         // ---- Phase 2: gather forward u and adjoint λ^* ----------------------
         MFEM_FOREACH_THREAD(iy, y, NGLL) {
             MFEM_FOREACH_THREAD(ix, x, NGLL) {
-                const int gx = gmap_x(ix, iy, ei);
-                const int gy = gmap_y(ix, iy, ei);
+                const int gx = gmap(ix, iy, ei);
+                const int gy = gmap(ix, iy, ei) + off_y;
                 s_ux[iy][ix] = d_fwd_u[gx];
                 s_uy[iy][ix] = d_fwd_u[gy];
                 s_lx[iy][ix] = d_adj_u[gx];
                 s_ly[iy][ix] = d_adj_u[gy];
+                if constexpr (Att::value) {
+                    s_px[iy][ix] = d_adj_p[gx];
+                    s_py[iy][ix] = d_adj_p[gy];
+                }
             }
         }
         MFEM_SYNC_THREAD;
@@ -227,25 +285,13 @@ void IsotropicElasticSensitivity2D::AccumulateKernel(
             MFEM_FOREACH_THREAD(ix, x, NGLL) {
 
                 // Reference gradients of forward and adjoint components.
-                real_t dux_xi = 0, dux_eta = 0;
-                real_t duy_xi = 0, duy_eta = 0;
-                real_t dlx_xi = 0, dlx_eta = 0;
-                real_t dly_xi = 0, dly_eta = 0;
-
-                SEM_NOUNROLL
-                for (int k = 0; k < NGLL; ++k) {
-                    const real_t hp_x = s_hprime[ix][k];
-                    dux_xi += s_ux[iy][k] * hp_x;
-                    duy_xi += s_uy[iy][k] * hp_x;
-                    dlx_xi += s_lx[iy][k] * hp_x;
-                    dly_xi += s_ly[iy][k] * hp_x;
-
-                    const real_t hp_y = s_hprime[iy][k];
-                    dux_eta += s_ux[k][ix] * hp_y;
-                    duy_eta += s_uy[k][ix] * hp_y;
-                    dlx_eta += s_lx[k][ix] * hp_y;
-                    dly_eta += s_ly[k][ix] * hp_y;
-                }
+                real_t d_xi[4], d_eta[4];
+                ReferenceGradient2D(NGLL, SharedFields2D<NGLL, 4>{{s_ux, s_uy, s_lx, s_ly}},
+                                    SharedBasis<NGLL>{s_dshape}, ix, iy, d_xi, d_eta);
+                const real_t dux_xi = d_xi[0], dux_eta = d_eta[0];
+                const real_t duy_xi = d_xi[1], duy_eta = d_eta[1];
+                const real_t dlx_xi = d_xi[2], dlx_eta = d_eta[2];
+                const real_t dly_xi = d_xi[3], dly_eta = d_eta[3];
 
                 // Inverse Jacobian entries (reference → physical).
                 const real_t j0 = invJP(0, ix, iy, ei);
@@ -291,8 +337,8 @@ void IsotropicElasticSensitivity2D::AccumulateKernel(
                     dux_dx * dux_dx + duy_dy * duy_dy + 2.0 * exy_u_sq;
 
                 // Gradient (K_ρ) needs forward acceleration · adjoint u.
-                const int gx = gmap_x(ix, iy, ei);
-                const int gy = gmap_y(ix, iy, ei);
+                const int gx = gmap(ix, iy, ei);
+                const int gy = gmap(ix, iy, ei) + off_y;
                 const real_t ax = d_fwd_a[gx];
                 const real_t ay = d_fwd_a[gy];
                 const real_t lx = d_adj_u[gx];
@@ -306,9 +352,23 @@ void IsotropicElasticSensitivity2D::AccumulateKernel(
                 d_k_rho[loc]    -= (ax * lx + ay * ly) * dt;
 
                 // Pseudo-Hessians (positive forward-illumination form).
-                d_h_lambda[loc] += div_u * div_u * dt;
-                d_h_mu[loc]     += 2.0 * eps_sq_u * dt;
-                d_h_rho[loc]    += (ax * ax + ay * ay) * dt;
+                if (d_h_lambda) { d_h_lambda[loc] += div_u * div_u * dt; }
+                if (d_h_mu) { d_h_mu[loc] += 2.0 * eps_sq_u * dt; }
+                if (d_h_rho) { d_h_rho[loc] += (ax * ax + ay * ay) * dt; }
+
+                if constexpr (Att::value) {
+                    // The memory term's adjoint: divergence and deviatoric strain.
+                    real_t p_xi[2], p_eta[2];
+                    ReferenceGradient2D(NGLL, SharedFields2D<NGLL, 2>{{s_px, s_py}},
+                                        SharedBasis<NGLL>{s_dshape}, ix, iy, p_xi, p_eta);
+                    const real_t dpx_xi = p_xi[0], dpx_eta = p_eta[0];
+                    const real_t dpy_xi = p_xi[1], dpy_eta = p_eta[1];
+                    real_t dpx_dx, dpx_dy, dpy_dx, dpy_dy;
+                    to_phys(dpx_xi, dpx_eta, dpx_dx, dpx_dy);
+                    to_phys(dpy_xi, dpy_eta, dpy_dx, dpy_dy);
+                    mem_sens.Accumulate(loc, dpx_dx, dpx_dy, dpy_dx, dpy_dy,
+                                        dux_dx, dux_dy, duy_dx, duy_dy, dt);
+                }
             }
         }
     });
@@ -318,92 +378,68 @@ void IsotropicElasticSensitivity2D::AccumulateKernel(
 // Save — chain rule (λ, μ, ρ) → (Vp, Vs, ρ)
 // =============================================================================
 
-namespace {
-
-void copy_to_field(const Vector& src, MaterialField& dst) {
-    const int n = src.Size();
-    const real_t* s = src.HostRead();
-    real_t* d = dst.HostWrite();
-    for (int i = 0; i < n; ++i) d[i] = s[i];
-}
-
-}  // anonymous namespace
-
 void IsotropicElasticSensitivity2D::Save(
     const std::string& dir, ParMesh& /*mesh*/, int source_id)
 {
+    // Back to SI from a scaled run (simulation.scaling); 1 otherwise.
+    const Vector k_lambda_si = InUnits(k_lambda_, KernelUnit(0));
+    const Vector k_mu_si = InUnits(k_mu_, KernelUnit(0));
+    const Vector k_rho_si = InUnits(k_rho_, KernelUnit(2));
+    const Vector k_qkappa_si = InUnits(k_qkappa_, KernelUnit(0));
+    const Vector k_qmu_si = InUnits(k_qmu_, KernelUnit(0));
+
     const int total = ngll_ * ngll_ * ne_;
 
-    MaterialField vp_field(ne_, ngll_, ngll_);
-    MaterialField vs_field(ne_, ngll_, ngll_);
-    MaterialField rho_field(ne_, ngll_, ngll_);
-
-    const real_t* h_klam  = k_lambda_.HostRead();
-    const real_t* h_kmu   = k_mu_.HostRead();
-    const real_t* h_krho  = k_rho_.HostRead();
-    const real_t* h_cvp   = coeff_vp_.HostRead();
-    const real_t* h_cvsmu = coeff_vs_mu_.HostRead();
-    const real_t* h_cvslm = coeff_vs_lam_.HostRead();
-
-    real_t* h_vp  = vp_field.HostWrite();
-    real_t* h_vs  = vs_field.HostWrite();
-    real_t* h_rho = rho_field.HostWrite();
-    for (int i = 0; i < total; ++i) {
-        const real_t klam = h_klam[i];
-        const real_t kmu  = h_kmu[i];
-        h_vp[i]  = h_cvp[i] * klam;
-        h_vs[i]  = h_cvsmu[i] * kmu + h_cvslm[i] * klam;
-        h_rho[i] = h_krho[i];
-    }
-
-    std::ostringstream oss;
-    oss << "_src" << std::setfill('0') << std::setw(3) << source_id;
-    const std::string suffix = oss.str();
-    const std::string mesh_path = dir + "/mesh.mesh";
-
+    const real_t* h_klam  = k_lambda_si.HostRead();
+    const real_t* h_kmu   = k_mu_si.HostRead();
     MPI_Comm comm = fes_->GetComm();
-    SaveFieldBP(dir + "/kernel_vp"  + suffix + ".bp", "data", vp_field,  mesh_path, comm);
-    SaveFieldBP(dir + "/kernel_vs"  + suffix + ".bp", "data", vs_field,  mesh_path, comm);
-    SaveFieldBP(dir + "/kernel_rho" + suffix + ".bp", "data", rho_field, mesh_path, comm);
+    // To the material's parameters (vp, vs, rho), K_rho at fixed velocities.
+    std::vector<Vector> kp;
+    material_.ChainToParameters(h_klam, h_kmu, k_rho_si.HostRead(), /*hessian=*/false, kp);
+
+    WriteParameters<2>(dir + "/kernel_", material_.ParameterNames(), kp, source_id, ne_, comm);
+
+    if (!has_q_) return;
+
+    // dJ/d(1/Q). k_q* carries the memory-constraint part; the rest is the
+    // unrelaxed correction moving the stored moduli, which is a chain rule on
+    // the moduli kernels. lambda_u = kappa_u - mu_u, so at fixed mu_u
+    // dJ/dkappa_u is k_lambda, and at fixed kappa_u dJ/dmu_u is k_mu - k_lambda.
+    MaterialField qk_field(ne_, ngll_, ngll_);
+    MaterialField qm_field(ne_, ngll_, ngll_);
+    const real_t* h_kqk = k_qkappa_si.HostRead();
+    const real_t* h_kqm = k_qmu_si.HostRead();
+    const real_t* h_cqk = coeff_qk_.HostRead();
+    const real_t* h_cqm = coeff_qm_.HostRead();
+    real_t* h_qk = qk_field.HostWrite();
+    real_t* h_qm = qm_field.HostWrite();
+    for (int i = 0; i < total; ++i) {
+        h_qk[i] = h_kqk[i] + h_cqk[i] * h_klam[i];
+        h_qm[i] = h_kqm[i] + h_cqm[i] * (h_kmu[i] - h_klam[i]);
+    }
+    // Named for the model field they differentiate, so that the pairing
+    // update_model needs -- model X.bp stepped by kernel_X.bp -- is the one
+    // the names make obvious. Q_PARAMETERISATION.md.
+    const std::string suffix = SourceSuffix(source_id);
+    WriteField(dir + "/kernel_qinv_kappa" + suffix + ".bp", "data", qk_field, comm);
+    WriteField(dir + "/kernel_qinv_mu"    + suffix + ".bp", "data", qm_field, comm);
 }
 
 void IsotropicElasticSensitivity2D::SaveHessian(
     const std::string& dir, ParMesh& /*mesh*/, int source_id)
 {
-    const int total = ngll_ * ngll_ * ne_;
+    if (!hessian_) { return; }
+    // Back to SI from a scaled run (simulation.scaling); 1 otherwise.
+    const Vector h_lambda_si = InUnits(h_lambda_, HessianUnit(0));
+    const Vector h_mu_si = InUnits(h_mu_, HessianUnit(0));
+    const Vector h_rho_si = InUnits(h_rho_, HessianUnit(2));
 
-    MaterialField hvp_field(ne_, ngll_, ngll_);
-    MaterialField hvs_field(ne_, ngll_, ngll_);
-    MaterialField hrho_field(ne_, ngll_, ngll_);
+    std::vector<Vector> hp;
+    material_.ChainToParameters(h_lambda_si.HostRead(), h_mu_si.HostRead(),
+                                h_rho_si.HostRead(), /*hessian=*/true, hp);
 
-    const real_t* h_hlam  = h_lambda_.HostRead();
-    const real_t* h_hmu   = h_mu_.HostRead();
-    const real_t* h_hrho  = h_rho_.HostRead();
-    const real_t* h_cvp   = coeff_vp_.HostRead();
-    const real_t* h_cvsmu = coeff_vs_mu_.HostRead();
-    const real_t* h_cvslm = coeff_vs_lam_.HostRead();
-
-    real_t* h_vp  = hvp_field.HostWrite();
-    real_t* h_vs  = hvs_field.HostWrite();
-    real_t* h_rho = hrho_field.HostWrite();
-    for (int i = 0; i < total; ++i) {
-        const real_t hlam = h_hlam[i];
-        const real_t hmu  = h_hmu[i];
-        // Sum of squared chain-rule coefficients (diagonal Gauss-Newton).
-        h_vp[i]  = h_cvp[i] * h_cvp[i] * hlam;
-        h_vs[i]  = h_cvsmu[i] * h_cvsmu[i] * hmu + h_cvslm[i] * h_cvslm[i] * hlam;
-        h_rho[i] = h_hrho[i];
-    }
-
-    std::ostringstream oss;
-    oss << "_src" << std::setfill('0') << std::setw(3) << source_id;
-    const std::string suffix = oss.str();
-    const std::string mesh_path = dir + "/mesh.mesh";
-
-    MPI_Comm comm = fes_->GetComm();
-    SaveFieldBP(dir + "/hessian_vp"  + suffix + ".bp", "data", hvp_field,  mesh_path, comm);
-    SaveFieldBP(dir + "/hessian_vs"  + suffix + ".bp", "data", hvs_field,  mesh_path, comm);
-    SaveFieldBP(dir + "/hessian_rho" + suffix + ".bp", "data", hrho_field, mesh_path, comm);
+    WriteParameters<2>(dir + "/hessian_", material_.ParameterNames(), hp, source_id, ne_,
+                       fes_->GetComm());
 }
 
 // =============================================================================
@@ -412,7 +448,11 @@ void IsotropicElasticSensitivity2D::SaveHessian(
 
 #define INSTANTIATE_ELASTIC_SENS_2D(NGLL) \
     template void IsotropicElasticSensitivity2D::AccumulateKernel<NGLL>( \
-        const Vector&, const Vector&, const Vector&, real_t);
+        const Vector&, const Vector&, const Vector&, real_t, \
+        const AttenuationFields*, std::false_type); \
+    template void IsotropicElasticSensitivity2D::AccumulateKernel<NGLL>( \
+        const Vector&, const Vector&, const Vector&, real_t, \
+        const AttenuationFields*, std::true_type);
 
 SEM_INSTANTIATE_NGLL_2D(INSTANTIATE_ELASTIC_SENS_2D)
 

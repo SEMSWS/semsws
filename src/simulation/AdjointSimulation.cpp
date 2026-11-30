@@ -1,20 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file AdjointSimulation.cpp
  * @brief Implementation of AdjointSimulation class
  */
 
+#include "checkpoint/CheckpointSweep.hpp"
+#include "util/Directories.hpp"
 #include "simulation/AdjointSimulation.hpp"
+#include "timeinteg/TimeIntegrator.hpp"
 #include "fwi/SensitivityKernelFactory.hpp"
-#include "material/AcousticMaterialBase.hpp"
-#include "material/ElasticMaterialBase.hpp"
+#include "util/Profiler.hpp"
+#include "material/anisotropic_elastic/AnisotropicElasticMaterial.hpp"
 #include "operator/OperatorFactory.hpp"
+#include "operator/WaveOperatorBase.hpp"
 #include "config/ConfigLoaders.hpp"
 #include "config/ConfigTypes.hpp"
 #include <iostream>
 #include <iomanip>
 #include <fstream>
-#include <sys/stat.h>
 #include <chrono>
+#include <cmath>
 
 namespace SEM {
 
@@ -36,13 +41,15 @@ void AdjointSimulation<Dim>::Run() {
                   "AdjointSimulation supports 2D and 3D");
 
     MFEM_VERIFY(this->config_, "Config must be loaded before Run()");
-    MFEM_VERIFY(this->sources_, "Sources must be set up before Run()");
+    MFEM_VERIFY(this->fwd_.sources, "Sources must be set up before Run()");
 
     num_checkpoints_ = this->config_->GetNumCheckpoints();
 
     // Determine mode
-    std::string sim_mode = this->config_->GetSimulationMode();
-    misfit_only_ = (sim_mode == "misfit_only");
+    const SimulationMode sim_mode = this->config_->Mode();
+    misfit_only_ = (sim_mode == SimulationMode::MisfitOnly);
+    gn_hvp_ = (sim_mode == SimulationMode::GnHvp);
+    linearized_ = (sim_mode == SimulationMode::LinearizedResidual);
 
     // Per-phase timers reset for this Run() call.
     ResetPhaseTimers();
@@ -50,122 +57,83 @@ void AdjointSimulation<Dim>::Run() {
     // Create kernel output directory (used for misfit files in both modes)
     std::string kernel_dir = this->config_->GetKernelOutputDir();
     if (kernel_dir.empty()) kernel_dir = this->OutputDir() + "/kernels";
-    if (this->IsRoot()) {
-        mkdir(kernel_dir.c_str(), 0755);
-    }
-    MPI_Barrier(this->Comm());
+    MakeDirectoriesOnRoot(kernel_dir, this->Comm());
+
+    run_.reset(new AdjointRun{*this->config_, this->Comm(), Dim, this->NumSteps(),
+                              this->Dt(), this->T0(), this->scales_, this->Mesh(),
+                              kernel_dir, this->OutputDir(), {}});
+    side_ = std::make_unique<AdjointSide>(this->Material().GetDomainType(), "");
+    side_->fes = &this->FESpace();
+    side_->op = &this->Operator();
+    side_->u = &this->Displacement();
+    side_->v = &this->Velocity();
+    side_->a = &this->Acceleration();
+    side_->sources = &this->Sources();
+    run_->sides = {side_.get()};
 
     // Create sensitivity kernel (inversion mode only)
-    if (!misfit_only_) {
+    if (!misfit_only_ && !linearized_) {
+        PROFILE_REGION_GPU("Run:CreateKernel");
         CreateKernel();
     }
-
-    total_misfit_ = 0.0;
-    total_l2_misfit_ = 0.0;
 
     // Single forward+adjoint per shot. All configured sources fire together
     // (simultaneous superposition), mirroring ForwardSimulation::Run.
     // Multi-shot inversion is handled externally by the driver (per-shot
     // YAML synthesis), which accumulates kernels across shots via SumKernels.
-    RunOneShot(kernel_dir);
+    this->Reset();
+    this->Initialize();
+    {
+        PROFILE_REGION_GPU("Run:SetupObservedData");
+        run_->SetupData(/*record=*/!linearized_);
+        run_->ApplyDataWeights();
+    }
+    if (linearized_) {
+        run_->LinearizedResidual();
+    } else if (misfit_only_) {
+        RunMisfitOnly();
+    } else {
+        if (gn_hvp_) SetupBorn();
+        num_checkpoints_ = run_->AllocateCheckpoints();
+        // Includes the forward sweep with receiver recording
+        PROFILE_REGION_GPU("Run:AdjointSweep");
+        AdjointSweep();
+    }
+    run_->Release();
+    born_.reset();
+    born_integ_.reset();
 
     using Clock = std::chrono::steady_clock;
     const int shot_id = this->config_->GetSourceShotId();
 
+    // Before anything this shot produced reaches disk.
+    run_->RefuseNonFiniteMisfit();
+
     // Save kernel (inversion mode only)
-    if (!misfit_only_) {
+    if (!misfit_only_ && !linearized_) {
         auto t0 = Clock::now();
-        kernel_->Save(kernel_dir, this->Mesh(), shot_id);
-        kernel_->SaveHessian(kernel_dir, this->Mesh(), shot_id);
+        PROFILE_REGION_GPU("Run:SaveKernels");
+        SensitivityKernelBase& kernel = *side_->kernel;
+        kernel.Save(kernel_dir, this->Mesh(), shot_id);
+        kernel.SaveHessian(kernel_dir, this->Mesh(), shot_id);
         t_io_kernel_ += std::chrono::duration<double>(Clock::now() - t0).count();
         n_kernel_writes_++;
-        kernel_->Reset();
-        kernel_->ResetHessian();
+        kernel.Reset();
+        kernel.ResetHessian();
     }
 
     // Save shot misfit to file (both modes)
     if (this->IsRoot()) {
         auto t0 = Clock::now();
-        char shot_str[8];
-        snprintf(shot_str, sizeof(shot_str), "%04d", shot_id);
-        std::string misfit_file = kernel_dir + "/misfit_shot"
-            + shot_str + ".txt";
-        std::ofstream ofs(misfit_file);
-        ofs << std::scientific << std::setprecision(12)
-            << total_misfit_ << std::endl;
-        // Diagnostic L2 sidecar (parallel-computed, never feeds adjoint).
-        std::string l2_file = kernel_dir + "/misfit_l2_shot"
-            + shot_str + ".txt";
-        std::ofstream ofs_l2(l2_file);
-        ofs_l2 << std::scientific << std::setprecision(12)
-            << total_l2_misfit_ << std::endl;
+        run_->WriteMisfit();
         t_io_misfit_ += std::chrono::duration<double>(Clock::now() - t0).count();
         n_misfit_writes_++;
     }
-}
 
-// =============================================================================
-// RunOneShot — single-shot dispatcher (all sources fire simultaneously)
-// =============================================================================
-
-template<int Dim>
-void AdjointSimulation<Dim>::RunOneShot(const std::string& kernel_dir) {
-    if (misfit_only_) {
-        RunMisfitOnly(kernel_dir);
-    } else {
-        // --- Phase 0: Common setup ---
-        this->Reset();
-        this->Initialize();
-
-        // Load observed data from the bundled HDF5 (sources.file + shot_id).
-        const std::string obs_file = this->config_->GetSourceFile();
-        const int shot_id = this->config_->GetSourceShotId();
-        MFEM_VERIFY(!obs_file.empty(),
-            "sources.file is empty; required for inversion mode");
-        ObservedData observed;
-        observed.Load(obs_file, shot_id, Dim, this->Comm());
-
-        // Determine domain type
-        DomainType domain = GetDomainFromMaterial(this->Material().GetType());
-
-        // Create adjoint source handler
-        std::string misfit_type = this->config_->GetMisfitType();
-        adjoint_source_ = std::make_unique<AdjointSource>(
-            &this->FESpace(), this->Comm(), domain, misfit_type);
-        adjoint_source_->SetObservedData(observed);
-
-        // Create forward receivers at observed data positions
-        fwd_receivers_ = adjoint_source_->CreateForwardReceivers(
-            this->FESpace(), &this->comm_, domain,
-            this->NumSteps(), this->Dt());
-
-        // Per-rank hyperslab read of owned observed channels
-        observed.FetchOwnedData(*fwd_receivers_, this->Comm());
-
-        // Align observed grid (auto-resample on mismatch).
-        observed.AlignToSimulation(this->NumSteps(), this->Dt());
-
-        // Set fields for recording
-        fwd_receivers_->SetFields(
-            &this->Displacement(), &this->Velocity(), &this->Acceleration());
-
-        // GPU device init for receivers
-        if (Device::Allows(Backend::DEVICE_MASK)) {
-            int buffer_steps = this->config_ ? this->config_->GetReceiverBufferSteps() : 0;
-            fwd_receivers_->DeviceInit(buffer_steps);
-        }
-
-        // Create checkpoint storage
-        storage_ = std::make_unique<InMemoryStorage>(num_checkpoints_);
-
-        // --- Revolve adjoint (includes forward sweep with receiver recording) ---
-        RevolveAdjoint(kernel_dir);
-
-        // Cleanup
-        fwd_receivers_.reset();
-        adjoint_source_.reset();
-        storage_.reset();
-    }
+#ifdef SEM_ENABLE_PROFILING
+    // The region table, as ForwardSimulation::Run prints it.
+    SEM::Profiler::Instance().PrintMPISummary(this->Comm());
+#endif
 }
 
 // =============================================================================
@@ -173,338 +141,181 @@ void AdjointSimulation<Dim>::RunOneShot(const std::string& kernel_dir) {
 // =============================================================================
 
 template<int Dim>
-void AdjointSimulation<Dim>::RunMisfitOnly(const std::string& kernel_dir) {
-    // Reset simulation state
-    this->Reset();
-    this->Initialize();
-
-    // Load observed data from the bundled HDF5 (sources.file + shot_id).
-    const std::string obs_file = this->config_->GetSourceFile();
-    const int shot_id = this->config_->GetSourceShotId();
-    MFEM_VERIFY(!obs_file.empty(),
-        "sources.file is empty; required for misfit_only mode");
-    ObservedData observed;
-    observed.Load(obs_file, shot_id, Dim, this->Comm());
-
-    // Determine domain type
-    DomainType domain = GetDomainFromMaterial(this->Material().GetType());
-
-    // Create adjoint source handler (for misfit computation)
-    std::string misfit_type = this->config_->GetMisfitType();
-    adjoint_source_ = std::make_unique<AdjointSource>(
-        &this->FESpace(), this->Comm(), domain, misfit_type);
-    adjoint_source_->SetObservedData(observed);
-
-    // Create forward receivers at observed data positions
-    fwd_receivers_ = adjoint_source_->CreateForwardReceivers(
-        this->FESpace(), &this->comm_, domain,
-        this->NumSteps(), this->Dt());
-
-    // Per-rank hyperslab read of owned observed channels
-    observed.FetchOwnedData(*fwd_receivers_, this->Comm());
-
-    // Align observed grid (auto-resample on mismatch).
-    observed.AlignToSimulation(this->NumSteps(), this->Dt());
-
-    // Set fields for recording
-    fwd_receivers_->SetFields(
-        &this->Displacement(), &this->Velocity(), &this->Acceleration());
-
-    // GPU device init for receivers
-    if (Device::Allows(Backend::DEVICE_MASK)) {
-        int buffer_steps = this->config_ ? this->config_->GetReceiverBufferSteps() : 0;
-        fwd_receivers_->DeviceInit(buffer_steps);
-    }
-
-    // --- Forward sweep ---
-    int nt = this->NumSteps();
-    int buffer_steps = this->config_ ? this->config_->GetReceiverBufferSteps() : 0;
-    for (int step = 0; step < nt; step++) {
-        fwd_receivers_->Record(step, buffer_steps);
-        this->runner_.Step(
-            this->Displacement(), this->Velocity(), this->Acceleration());
-    }
-
-    // Flush GPU receiver buffers
-    if (Device::Allows(Backend::DEVICE_MASK)) {
-        fwd_receivers_->FlushDeviceBuffer();
-    }
-
-    // Save synthetic seismograms (filename suffix = shot_id, position from first source)
+void AdjointSimulation<Dim>::RunMisfitOnly() {
+    const int nt = this->NumSteps();
     {
+        // Timed, because the summary prints it. The counters are otherwise
+        // only touched inside AdjointSweep, which this route never enters,
+        // so the line always read "Forward sweep: 0.000 (0.0%, 0 steps)" and
+        // the whole run fell into "Other".
         using Clock = std::chrono::steady_clock;
-        fwd_receivers_->SetOutputConfig("hdf5", kernel_dir, "synthetic");
-        Vector src_pos(Dim);
-        if (this->sources_->NumSources() > 0) {
-            const Vector& p = this->sources_->GetSource(0)->Position();
-            for (int d = 0; d < Dim; d++) src_pos[d] = p[d];
-        } else {
-            src_pos = 0.0;
+        const auto t_begin = Clock::now();
+        for (int step = 0; step < nt; step++) {
+            run_->Record(step);
+            this->fwd_.runner.Step(
+                this->Displacement(), this->Velocity(), this->Acceleration());
         }
-        auto t0 = Clock::now();
-        fwd_receivers_->Save(shot_id, this->T0(), &src_pos);
-        t_io_synthetic_ += std::chrono::duration<double>(Clock::now() - t0).count();
-        n_synthetic_writes_++;
+        t_forward_advance_ += std::chrono::duration<double>(
+            Clock::now() - t_begin).count();
+        n_forward_steps_ += nt;
     }
-
-    // --- Compute misfit ---
-    total_misfit_ = adjoint_source_->ComputeResidual(*fwd_receivers_);
-    total_l2_misfit_ = adjoint_source_->L2MisfitValue();
-
-    // Cleanup
-    fwd_receivers_.reset();
-    adjoint_source_.reset();
+    run_->EvaluateMisfit();
 }
 
 // =============================================================================
-// RevolveAdjoint — Revolve-controlled forward (with receiver recording) + adjoint
+// AdjointSweep — checkpointed forward (with receiver recording) + adjoint
 // =============================================================================
 
 template<int Dim>
-void AdjointSimulation<Dim>::RevolveAdjoint(const std::string& kernel_dir) {
+void AdjointSimulation<Dim>::AdjointSweep() {
     int nt = this->NumSteps();
-    const int shot_id = this->config_->GetSourceShotId();
 
-    // Determine domain type and kappa pointer (needed at FirstTurn for BuildAdjointSources)
-    DomainType domain = GetDomainFromMaterial(this->Material().GetType());
-    const MaterialField* kappa_ptr = nullptr;
-    if (domain == DomainType::Fluid) {
-        const auto& acoustic_mat = static_cast<const AcousticMaterialBase2D&>(
-            this->Material());
-        kappa_ptr = &acoustic_mat.Kappa();
-    }
-
-    // Create adjoint state vectors (separate from forward)
-    ParGridFunction adj_u_gf(&this->FESpace());
-    ParGridFunction adj_v_gf(&this->FESpace());
-    ParGridFunction adj_a_gf(&this->FESpace());
-    adj_u_ = &adj_u_gf;
-    adj_v_ = &adj_v_gf;
-    adj_a_ = &adj_a_gf;
-
-    adj_u_gf = 0.0;
-    adj_v_gf = 0.0;
-    adj_a_gf = 0.0;
-
-    if (Device::Allows(Backend::DEVICE_MASK)) {
-        adj_u_gf.UseDevice(true);
-        adj_v_gf.UseDevice(true);
-        adj_a_gf.UseDevice(true);
-        adj_u_gf.Read();  // sync to device
-        adj_v_gf.Read();
-        adj_a_gf.Read();
-    }
-
+    side_->AllocateAdjoint();
     adjoint_step_ = 0;
-
-    // Enable device memory for forward snapshot vectors used in kernel accumulation.
-    // Without this, operator= copies to host only and .Read() in GPU kernels
-    // (forall_2D) would return host pointers, causing invalid device access.
-    if (Device::Allows(Backend::DEVICE_MASK)) {
-        fwd_u_snapshot_.UseDevice(true);
-        fwd_a_snapshot_.UseDevice(true);
-    }
-
-    // Initialize separate adjoint attenuation state (zero at t=T)
-    int att_size = this->Operator().AttenuationStateSize();
-    if (att_size > 0) {
-        adj_att_state_.SetSize(att_size);
-        adj_att_state_ = 0.0;
-        if (Device::Allows(Backend::DEVICE_MASK)) {
-            adj_att_state_.UseDevice(true);
-            adj_att_state_.Read();  // sync zero to device
-        }
-    }
-
+    adjoint_level_ = 0;
     current_forward_step_ = 0;
-    bool first_pass_done = false;
-
-    // Revolve loop
-    Revolve rev(nt, num_checkpoints_, this->IsRoot());
 
     // Progress file for monitoring (rank 0 only)
-    std::string progress_path = kernel_dir + "/progress.txt";
-    int revolve_iter = 0;
+    std::string progress_path = run_->kernel_dir + "/progress.txt";
     auto t_start = std::chrono::steady_clock::now();
     auto t_last_report = t_start;
     int last_report_adj_step = 0;
 
     // Per-operation cumulative timers (seconds). Member-scoped so the
-    // breakdown survives RevolveAdjoint return and reaches WriteSummaryToFile.
+    // breakdown survives AdjointSweep return and reaches WriteSummaryToFile.
     // `t_advance` is split by phase: first-pass forward vs adjoint-replay.
     using Clock = std::chrono::steady_clock;
     int n_advance_count = 0;
 
-    bool done = false;
-    while (!done) {
-        RevolveAction action = rev.Next();
-        revolve_iter++;
+    // What each action of the sweep (checkpoint/CheckpointSweep.hpp) does here,
+    // with the timing the summary reports.
+    CheckpointSweepActions act;
+    act.advance = [&](int from, int to, bool recording) {
+        n_advance_count++;
+        int n_steps = to - from;
+        auto t0 = Clock::now();
+        AdvanceForward(from, to, recording);
+        double dt = std::chrono::duration<double>(Clock::now() - t0).count();
+        if (recording) {
+            t_forward_advance_ += dt;
+            n_forward_steps_   += n_steps;
+        } else {
+            t_adjoint_replay_  += dt;
+            n_replay_steps_    += n_steps;
+        }
+    };
+    act.save = [&](int slot) {
+        n_save_++;
+        auto t0 = Clock::now();
+        side_->SaveCheckpoint(slot, current_forward_step_);
+        t_save_ += std::chrono::duration<double>(Clock::now() - t0).count();
+    };
+    act.restore = [&](int slot) {
+        n_restore_++;
+        auto t0 = Clock::now();
+        RestoreCheckpoint(slot);
+        t_restore_ += std::chrono::duration<double>(Clock::now() - t0).count();
+    };
+    act.begin_adjoint = [&] {
+        // First forward pass complete — process receivers and setup adjoint
 
-        switch (action) {
-        case RevolveAction::Advance: {
-            n_advance_count++;
-            int n_steps = rev.Capo() - rev.OldCapo();
-            auto t0 = Clock::now();
-            if (!first_pass_done) {
-                AdvanceForward(rev.OldCapo(), rev.Capo(), fwd_receivers_.get());
-            } else {
-                AdvanceForward(rev.OldCapo(), rev.Capo());
-            }
-            double dt = std::chrono::duration<double>(Clock::now() - t0).count();
-            if (!first_pass_done) {
-                t_forward_advance_ += dt;
-                n_forward_steps_   += n_steps;
-            } else {
-                t_adjoint_replay_  += dt;
-                n_replay_steps_    += n_steps;
-            }
-            break;
+        // Record the final sample. The first pass ends with the forward
+        // state at step nt-1, and AdvanceForward records *before*
+        // stepping, so steps 0..nt-2 are recorded and nt-1 is not.
+        // RunMisfitOnly records all nt of them, and the two modes must
+        // agree: `misfit_only` is what a line search evaluates while
+        // `inversion` is what the kernel differentiates, so a sample of
+        // disagreement makes the gradient the gradient of a different
+        // functional than the one being minimised.
+        MFEM_VERIFY(current_forward_step_ == nt - 1,
+            "AdjointSimulation: forward sweep ended at step "
+            << current_forward_step_ << ", expected " << nt - 1);
+        run_->Record(nt - 1);
+        run_->EvaluateMisfit();
+
+        // Build adjoint sources, and the units of the field they drive
+        const Scales adj_scales = run_->BuildAdjointSources();
+        if (adj_scales.enabled) {
+            const bool solid = side_->Solid();
+            side_->kernel->SetUnits(this->scales_.FieldUnit(solid),
+                                    adj_scales.FieldUnit(solid), this->scales_.time,
+                                    solid ? this->scales_.SolidStiffness()
+                                          : this->scales_.FluidStiffness());
         }
 
-        case RevolveAction::TakeShot: {
-            n_takeshot_++;
-            auto t0 = Clock::now();
-            SaveCheckpoint(rev.Check());
-            t_save_ += std::chrono::duration<double>(Clock::now() - t0).count();
-            break;
+        // Initialize adjoint integrator
+        adj_integrator_ = CreateTimeScheme(
+            this->config_->GetTimeScheme(),
+            this->scales_.enabled ? real_t(this->scales_.time) : real_t(1));
+        this->Operator().SetupSource(*side_->adjoint_source->GetSourceCollection());
+        adj_integrator_->Init(this->Operator(), 0.0, this->Dt());
+
+        // Restore forward source on operator for subsequent forward replay
+        this->Operator().SetupSource(this->Sources());
+    };
+    act.adjoint_step = [&](int step) {
+        MFEM_VERIFY(current_forward_step_ == step,
+            "AdjointSimulation: the adjoint of step " << step
+            << " with the forward state at " << current_forward_step_);
+        // Save forward state snapshot for kernel accumulation
+        auto t0_snap = Clock::now();
+        side_->TakeForward(*run_, current_forward_step_);
+        t_snapshot_ += std::chrono::duration<double>(Clock::now() - t0_snap).count();
+
+        // Adjoint step
+        auto t0_adj = Clock::now();
+        AdjointStep();
+        t_adjstep_ += std::chrono::duration<double>(Clock::now() - t0_adj).count();
+        n_adjoint_steps_++;
+        // Write progress file every 100 adjoint steps (rank 0 only)
+        if (adjoint_step_ % 100 == 0 && adjoint_step_ > 0 && this->IsRoot()) {
+            auto t_now = std::chrono::steady_clock::now();
+            double elapsed_total = std::chrono::duration<double>(t_now - t_start).count();
+            double elapsed_interval = std::chrono::duration<double>(t_now - t_last_report).count();
+            int steps_interval = adjoint_step_ - last_report_adj_step;
+            double rate = (elapsed_interval > 0) ? steps_interval / elapsed_interval : 0;
+            double pct = 100.0 * adjoint_step_ / nt;
+            double eta = (rate > 0) ? (nt - adjoint_step_) / rate : 0;
+            // Overwrite progress file from beginning
+            double t_advance_total = t_forward_advance_ + t_adjoint_replay_;
+            double t_other = elapsed_total - t_restore_ - t_save_
+                             - t_advance_total - t_snapshot_ - t_adjstep_;
+            std::ofstream pf(progress_path, std::ios::trunc);
+            pf << "adj_step: " << adjoint_step_ << " / " << nt
+               << " (" << std::fixed << std::setprecision(1) << pct << "%)\n"
+               << "elapsed: " << std::setprecision(1) << elapsed_total << " s\n"
+               << "rate: " << std::setprecision(1) << rate << " adj_steps/s\n"
+               << "ETA: " << std::setprecision(0) << eta << " s\n"
+               << "--- breakdown (cumulative) ---\n"
+               << "restore:  " << std::setprecision(1) << t_restore_ << " s"
+               << " (" << std::setprecision(0) << (100*t_restore_/elapsed_total) << "%)\n"
+               << "save:     " << std::setprecision(1) << t_save_ << " s"
+               << " (" << std::setprecision(0) << (100*t_save_/elapsed_total) << "%)\n"
+               << "fwd 1st:  " << std::setprecision(1) << t_forward_advance_ << " s"
+               << " (" << std::setprecision(0) << (100*t_forward_advance_/elapsed_total) << "%)\n"
+               << "fwd repl: " << std::setprecision(1) << t_adjoint_replay_ << " s"
+               << " (" << std::setprecision(0) << (100*t_adjoint_replay_/elapsed_total) << "%)\n"
+               << "snapshot: " << std::setprecision(1) << t_snapshot_ << " s"
+               << " (" << std::setprecision(0) << (100*t_snapshot_/elapsed_total) << "%)\n"
+               << "adjstep:  " << std::setprecision(1) << t_adjstep_ << " s"
+               << " (" << std::setprecision(0) << (100*t_adjstep_/elapsed_total) << "%)\n"
+               << "other:    " << std::setprecision(1) << t_other << " s"
+               << " (" << std::setprecision(0) << (100*t_other/elapsed_total) << "%)\n"
+               << "--- checkpoint stats ---\n"
+               << "saves:     " << n_save_ << "\n"
+               << "restores:  " << n_restore_ << "\n"
+               << "advances:  " << n_advance_count
+               << " (" << (n_forward_steps_ + n_replay_steps_) << " fwd steps)\n"
+               << "save_ms:   " << std::setprecision(1)
+               << (n_save_ > 0 ? 1000*t_save_/n_save_ : 0) << "\n"
+               << "restore_ms:" << std::setprecision(1)
+               << (n_restore_ > 0 ? 1000*t_restore_/n_restore_ : 0) << "\n";
+            t_last_report = t_now;
+            last_report_adj_step = adjoint_step_;
         }
+    };
+    RunCheckpointSweep(nt, num_checkpoints_, act);
 
-        case RevolveAction::Restore: {
-            n_restore_++;
-            auto t0 = Clock::now();
-            RestoreCheckpoint(rev.Check());
-            t_restore_ += std::chrono::duration<double>(Clock::now() - t0).count();
-            break;
-        }
-
-        case RevolveAction::FirstTurn: {
-            // First forward pass complete — process receivers and setup adjoint
-            first_pass_done = true;
-
-            // Flush GPU receiver buffers
-            if (Device::Allows(Backend::DEVICE_MASK)) {
-                fwd_receivers_->FlushDeviceBuffer();
-            }
-
-            // Save synthetic seismograms
-            {
-                fwd_receivers_->SetOutputConfig("hdf5", kernel_dir, "synthetic");
-                Vector src_pos(Dim);
-                if (this->sources_->NumSources() > 0) {
-                    const Vector& p = this->sources_->GetSource(0)->Position();
-                    for (int d = 0; d < Dim; d++) src_pos[d] = p[d];
-                } else {
-                    src_pos = 0.0;
-                }
-                auto t0 = Clock::now();
-                fwd_receivers_->Save(shot_id, this->T0(), &src_pos);
-                t_io_synthetic_ += std::chrono::duration<double>(Clock::now() - t0).count();
-                n_synthetic_writes_++;
-            }
-
-            // Compute residual (and the diagnostic L2 sidecar)
-            total_misfit_ = adjoint_source_->ComputeResidual(*fwd_receivers_);
-            total_l2_misfit_ = adjoint_source_->L2MisfitValue();
-
-            // Build adjoint sources
-            adjoint_source_->BuildAdjointSources(this->NumSteps(), this->Dt(), kappa_ptr);
-
-            // Initialize adjoint integrator
-            adj_integrator_ = std::make_unique<NewmarkCentralDifference>();
-            PointSourceCollection* adj_sources = adjoint_source_->GetSourceCollection();
-            this->Operator().SetupSource(*adj_sources);
-            adj_integrator_->Init(this->Operator(), 0.0, this->Dt());
-
-            // Restore forward source on operator for subsequent forward replay
-            this->Operator().SetupSource(this->Sources());
-
-            // FirstTurn also acts as the first adjoint step
-            fwd_u_snapshot_ = this->Displacement();
-            fwd_a_snapshot_ = this->Acceleration();
-            {
-                auto t0_adj = Clock::now();
-                AdjointStep();
-                t_adjstep_ += std::chrono::duration<double>(Clock::now() - t0_adj).count();
-                n_adjoint_steps_++;
-            }
-            break;
-        }
-
-        case RevolveAction::YouTurn: {
-            // Save forward state snapshot for kernel accumulation
-            auto t0_snap = Clock::now();
-            fwd_u_snapshot_ = this->Displacement();
-            fwd_a_snapshot_ = this->Acceleration();
-            t_snapshot_ += std::chrono::duration<double>(Clock::now() - t0_snap).count();
-
-            // Adjoint step
-            auto t0_adj = Clock::now();
-            AdjointStep();
-            t_adjstep_ += std::chrono::duration<double>(Clock::now() - t0_adj).count();
-            n_adjoint_steps_++;
-            // Write progress file every 100 adjoint steps (rank 0 only)
-            if (adjoint_step_ % 100 == 0 && adjoint_step_ > 0 && this->IsRoot()) {
-                auto t_now = std::chrono::steady_clock::now();
-                double elapsed_total = std::chrono::duration<double>(t_now - t_start).count();
-                double elapsed_interval = std::chrono::duration<double>(t_now - t_last_report).count();
-                int steps_interval = adjoint_step_ - last_report_adj_step;
-                double rate = (elapsed_interval > 0) ? steps_interval / elapsed_interval : 0;
-                double pct = 100.0 * adjoint_step_ / nt;
-                double eta = (rate > 0) ? (nt - adjoint_step_) / rate : 0;
-                // Overwrite progress file from beginning
-                double t_advance_total = t_forward_advance_ + t_adjoint_replay_;
-                double t_other = elapsed_total - t_restore_ - t_save_
-                                 - t_advance_total - t_snapshot_ - t_adjstep_;
-                std::ofstream pf(progress_path, std::ios::trunc);
-                pf << "adj_step: " << adjoint_step_ << " / " << nt
-                   << " (" << std::fixed << std::setprecision(1) << pct << "%)\n"
-                   << "elapsed: " << std::setprecision(1) << elapsed_total << " s\n"
-                   << "rate: " << std::setprecision(1) << rate << " adj_steps/s\n"
-                   << "ETA: " << std::setprecision(0) << eta << " s\n"
-                   << "--- breakdown (cumulative) ---\n"
-                   << "restore:  " << std::setprecision(1) << t_restore_ << " s"
-                   << " (" << std::setprecision(0) << (100*t_restore_/elapsed_total) << "%)\n"
-                   << "save:     " << std::setprecision(1) << t_save_ << " s"
-                   << " (" << std::setprecision(0) << (100*t_save_/elapsed_total) << "%)\n"
-                   << "fwd 1st:  " << std::setprecision(1) << t_forward_advance_ << " s"
-                   << " (" << std::setprecision(0) << (100*t_forward_advance_/elapsed_total) << "%)\n"
-                   << "fwd repl: " << std::setprecision(1) << t_adjoint_replay_ << " s"
-                   << " (" << std::setprecision(0) << (100*t_adjoint_replay_/elapsed_total) << "%)\n"
-                   << "snapshot: " << std::setprecision(1) << t_snapshot_ << " s"
-                   << " (" << std::setprecision(0) << (100*t_snapshot_/elapsed_total) << "%)\n"
-                   << "adjstep:  " << std::setprecision(1) << t_adjstep_ << " s"
-                   << " (" << std::setprecision(0) << (100*t_adjstep_/elapsed_total) << "%)\n"
-                   << "other:    " << std::setprecision(1) << t_other << " s"
-                   << " (" << std::setprecision(0) << (100*t_other/elapsed_total) << "%)\n"
-                   << "--- revolve stats ---\n"
-                   << "takeshots: " << n_takeshot_ << "\n"
-                   << "restores:  " << n_restore_ << "\n"
-                   << "advances:  " << n_advance_count
-                   << " (" << (n_forward_steps_ + n_replay_steps_) << " fwd steps)\n"
-                   << "save_ms:   " << std::setprecision(1)
-                   << (n_takeshot_ > 0 ? 1000*t_save_/n_takeshot_ : 0) << "\n"
-                   << "restore_ms:" << std::setprecision(1)
-                   << (n_restore_ > 0 ? 1000*t_restore_/n_restore_ : 0) << "\n";
-                t_last_report = t_now;
-                last_report_adj_step = adjoint_step_;
-            }
-            break;
-        }
-
-        case RevolveAction::Terminate:
-            done = true;
-            break;
-
-        case RevolveAction::Error:
-            MFEM_ABORT("Revolve error: " << static_cast<int>(rev.GetError()));
-            break;
-        }
-    }
-
-    // Cleanup adjoint state
-    adj_u_ = nullptr;
-    adj_v_ = nullptr;
-    adj_a_ = nullptr;
     adj_integrator_.reset();
 }
 
@@ -513,73 +324,101 @@ void AdjointSimulation<Dim>::RevolveAdjoint(const std::string& kernel_dir) {
 // =============================================================================
 
 template<int Dim>
-void AdjointSimulation<Dim>::AdvanceForward(int from_step, int to_step,
-                                             ReceiverArray* receivers) {
-    int buffer_steps = 0;
-    if (receivers) {
-        buffer_steps = this->config_ ? this->config_->GetReceiverBufferSteps() : 0;
-    }
-
+void AdjointSimulation<Dim>::AdvanceForward(int from_step, int to_step, bool recording) {
+    // The Born state is carried on the recording (first) sweep only: J v is
+    // complete when it ends, and every replay is of the background alone.
+    const bool born = recording && born_;
     for (int s = from_step; s < to_step; s++) {
-        if (receivers) {
-            receivers->Record(s, buffer_steps);
-        }
-        this->runner_.Step(
+        if (recording) run_->Record(s);
+        this->fwd_.runner.Step(
             this->Displacement(), this->Velocity(), this->Acceleration());
+        if (born) { AdvanceBorn(s + 1); }
         current_forward_step_ = s + 1;
     }
 }
 
 // =============================================================================
-// SaveCheckpoint / RestoreCheckpoint
+// gn_hvp: the Born state
 // =============================================================================
 
 template<int Dim>
-void AdjointSimulation<Dim>::SaveCheckpoint(int slot) {
-    // Pack attenuation state
-    Vector att_state;
-    int att_size = this->Operator().AttenuationStateSize();
-    if (att_size > 0) {
-        att_state.SetSize(att_size);
-        if (Device::Allows(Backend::DEVICE_MASK)) {
-            att_state.UseDevice(true);
-        }
-        this->Operator().GetAttenuationState(att_state);
+void AdjointSimulation<Dim>::SetupBorn() {
+    born_ = std::make_unique<BornRun<Dim>>(*this->config_, this->scales_, this->Comm(),
+                                           this->Dt());
+    BornSide<Dim>& b = born_->AddSide();
+    b.material = &this->Material();
+    b.fes = &this->FESpace();
+    b.op = &this->Operator();
+    b.u0 = &this->Displacement();
+    b.v0 = &this->Velocity();
+    b.a0 = &this->Acceleration();
+    b.sources = &this->Sources();
+    if (born_->FiniteDifference()) {
+        // The run's own material description with the perturbed fields swapped
+        // in: an FWI run reads its model from .bp files, and the driver writes
+        // m + epsilon v beside them.
+        MaterialConfig mc = LoadMaterialConfig(*this->config_);
+        born_->PerturbModel(mc);
+        b.perturbed_material = this->fwd_.BuildMaterial(mc);
+        b.perturbed_op = this->fwd_.BuildOperator(
+            *b.perturbed_material, this->OperatorConfigFor(*b.perturbed_material));
+        b.perturbed_material->ReleaseAfterSetup(MaterialUse::Forward);
+        born_integ_ = CreateTimeScheme(
+            this->config_->GetTimeScheme(),
+            this->scales_.enabled ? real_t(this->scales_.time) : real_t(1));
+        born_integ_->Init(*b.perturbed_op, this->T0(), this->Dt());
     }
-
-    storage_->Save(slot,
-                   this->Displacement(),
-                   this->Velocity(),
-                   this->Acceleration(),
-                   att_state,
-                   current_forward_step_);
+    born_->Setup();
+    side_->MakeBornReceivers(*run_, b.u.get(), b.v.get(), b.a.get());
 }
 
 template<int Dim>
+void AdjointSimulation<Dim>::AdvanceBorn(int step) {
+    PROFILE_REGION_GPU("Born:Step");
+    // The end-of-step time from the step index, as the background's runner
+    // forms it (ExplicitTimeIntegrator::Step).
+    const real_t dt_op = this->Dt();
+    const real_t t_next = this->T0() + step * dt_op;
+    born_->Step(t_next, [&](const std::vector<BornField>& fields) {
+        const BornField& f = fields.front();
+        if (born_integ_) {
+            born_integ_->Step(f.u, f.v, f.a, t_next, dt_op);
+            return;
+        }
+        // The same Newmark step as the background's (its integrator's
+        // Advance), split at the operator's pre-coupling RHS so the secondary
+        // source can go in. The update in the run's time unit, the operator's
+        // dt in seconds, as the integrator keeps them (SetTimeUnit).
+        const real_t dt = this->scales_.enabled
+            ? real_t(dt_op / this->scales_.time) : dt_op;
+        this->Integrator().Advance({{f.op, f.u, f.v, f.a}}, dt, [&] {
+            f.op.AssemblePreCouplingRHS(f.u, dt_op);
+            ParGridFunction* rhs = f.op.RhsPtr();
+            MFEM_VERIFY(rhs, "gn_hvp: the operator does not expose its right-hand side");
+            if (f.secondary) { f.secondary(*rhs); }
+            f.op.FinalizeAndApplyMass(f.v, f.a);
+        });
+    });
+}
+
+// =============================================================================
+// RestoreCheckpoint
+// =============================================================================
+
+template<int Dim>
 void AdjointSimulation<Dim>::RestoreCheckpoint(int slot) {
-    int restored_step = 0;
-    Vector att_state;
-    if (Device::Allows(Backend::DEVICE_MASK)) {
-        att_state.UseDevice(true);
-    }
-
-    storage_->Load(slot,
-                   this->Displacement(),
-                   this->Velocity(),
-                   this->Acceleration(),
-                   att_state,
-                   restored_step);
-
-    // Restore attenuation state
-    if (att_state.Size() > 0) {
-        this->Operator().SetAttenuationState(att_state);
-    }
-
-    current_forward_step_ = restored_step;
+    current_forward_step_ = side_->RestoreCheckpoint(slot);
 
     // Reset runner state to match restored step
-    this->Runner().SetState(restored_step,
-                            this->T0() + restored_step * this->Dt());
+    this->Runner().SetState(current_forward_step_,
+                            this->T0() + current_forward_step_ * this->Dt());
+
+    // And the integrator, whose first call after Init only zeroes the state.
+    // Without this a replay from the step-0 checkpoint runs a real integration
+    // where the first pass ran that no-op, so it injects a source sample the
+    // recorded pass never saw and the kernel is contracted against a wavefield
+    // that did not produce the synthetics. See ExplicitTimeIntegrator::RewindTo.
+    this->Integrator().RewindTo(current_forward_step_);
 }
 
 // =============================================================================
@@ -588,42 +427,52 @@ void AdjointSimulation<Dim>::RestoreCheckpoint(int slot) {
 
 template<int Dim>
 void AdjointSimulation<Dim>::AdjointStep() {
+    // The sweep starts one level past the record, at nt: a VEL or ACC sample
+    // at nt-1 reads the state there (ApplyAdjointPipeline), and its adjoint
+    // source sample is the first injected. Its adjoint state is zero, so it
+    // contracts nothing; it only starts the adjoint, before forward step nt-1.
+    if (adjoint_level_ == 0) { AdjointLevel(false); }
+    AdjointLevel(true);
+    adjoint_step_++;
+}
+
+template<int Dim>
+void AdjointSimulation<Dim>::AdjointLevel(bool contract) {
     // Accumulate kernel using current forward and adjoint wavefields
     // K_kappa += (1/kappa^2) * p_fwd_tt * p_adj * dt
     // K_rho   += (1/rho) * grad(p_fwd) . grad(p_adj) * dt
-    kernel_->Accumulate(fwd_u_snapshot_, fwd_a_snapshot_, *adj_u_, this->Dt());
+    side_->Accumulate(*side_->adj_u, this->Dt(), contract);
 
     // Swap to adjoint source for the adjoint time step
-    PointSourceCollection* adj_sources = adjoint_source_->GetSourceCollection();
-    this->Operator().SetupSource(*adj_sources);
+    {
+        PROFILE_REGION_GPU("Adjoint:SetupSource");
+        this->Operator().SetupSource(*side_->adjoint_source->GetSourceCollection());
+    }
 
-    // Save forward attenuation state, load adjoint attenuation state
-    // (forward and adjoint share the same operator, so we must swap states)
-    Vector fwd_att_state;
-    bool has_attenuation = (adj_att_state_.Size() > 0);
-    if (has_attenuation) {
-        fwd_att_state.SetSize(adj_att_state_.Size());
-        if (Device::Allows(Backend::DEVICE_MASK)) {
-            fwd_att_state.UseDevice(true);
+    // The adjoint STF is time-reversed: stf(0) is the record's level nt.
+    // The operator is its own adjoint (WaveOperator::ExplicitSolve).
+    // The first level starts the central difference transposed: the state
+    // zero at levels nt+1 and nt and the source at index 0 its acceleration,
+    // which is a step from rest at time index 0 (the integrator's first call
+    // only zeroes the state). A start from rest a level later, as the
+    // forward's, never injects index 0 and 1 (test_adjoint_record_end.py).
+    // The operator is its own adjoint but for a fluid's attenuation, which
+    // steps its transpose (WaveOperator::SetTransposedAttenuation).
+    this->Operator().SetTransposedAttenuation(true);
+    if (adjoint_level_ == 0) {
+        for (int i = 0; i < 2; ++i) {
+            adj_integrator_->Step(*side_->adj_u, *side_->adj_v, *side_->adj_a, 0,
+                                  this->Dt());
         }
-        this->Operator().GetAttenuationState(fwd_att_state);
-        this->Operator().SetAttenuationState(adj_att_state_);
     }
-
-    // Adjoint time step using adjoint step counter
-    // adjoint_step_ counts from 0 (corresponding to forward step nt-1)
-    // The adjoint STF is time-reversed: stf(0) = w(T)*residual(T), etc.
-    real_t adj_time = adjoint_step_ * this->Dt();
-    adj_integrator_->AdjointStep(*adj_u_, *adj_v_, *adj_a_, adj_time, this->Dt());
-    adjoint_step_++;
-
-    // Save adjoint attenuation state, restore forward attenuation state
-    if (has_attenuation) {
-        this->Operator().GetAttenuationState(adj_att_state_);
-        this->Operator().SetAttenuationState(fwd_att_state);
-    }
+    adj_integrator_->Step(*side_->adj_u, *side_->adj_v, *side_->adj_a,
+                          (adjoint_level_ + 1) * this->Dt(), this->Dt());
+    this->Operator().SetTransposedAttenuation(false);
+    adjoint_level_++;
+    side_->ReturnMemory();
 
     // Restore forward source for subsequent forward replay
+    PROFILE_REGION_GPU("Adjoint:SetupSource");
     this->Operator().SetupSource(this->Sources());
 }
 
@@ -635,43 +484,27 @@ template<int Dim>
 void AdjointSimulation<Dim>::CreateKernel() {
     MFEM_VERIFY(this->material_ready_, "Material must be set up before creating kernel");
 
-    // Dispatch via domain (Fluid / Solid) to the matching dim-specific
-    // sensitivity-kernel factory. Each factory aborts if a particular
-    // (physics, material) combination is not yet implemented, so new cases
+    // CreateSensitivityKernel dispatches on dimension, domain and material
+    // type, and aborts if a combination is not yet implemented, so new cases
     // are added there rather than here.
-    const std::string backend = this->config_
-        ? this->config_->GetSensitivityBackend()
-        : std::string("hand");
-    const DomainType domain = this->Material().GetDomainType();
-    if constexpr (Dim == 2) {
-        if (domain == DomainType::Fluid) {
-            kernel_ = CreateAcousticSensitivityKernel2D(
-                static_cast<const AcousticMaterialBase2D&>(this->Material()),
-                this->FESpace(), backend);
-        } else {
-            kernel_ = CreateElasticSensitivityKernel2D(
-                static_cast<const ElasticMaterialBase2D&>(this->Material()),
-                this->FESpace(), backend);
-        }
-    } else {
-        if (domain == DomainType::Fluid) {
-            kernel_ = CreateAcousticSensitivityKernel3D(
-                static_cast<const AcousticMaterialBase3D&>(this->Material()),
-                this->FESpace(), backend);
-        } else {
-            kernel_ = CreateElasticSensitivityKernel3D(
-                static_cast<const ElasticMaterialBase3D&>(this->Material()),
-                this->FESpace(), backend);
-        }
-    }
+    // Whether the Q kernels are formed, and nothing else; see
+    // YamlConfig::GetSensitivityQKernel.
+    const bool q_kernel = this->config_
+        ? this->config_->GetSensitivityQKernel()
+        : true;
+    auto& kernel = side_->kernel;
+    kernel = CreateSensitivityKernel<Dim>(this->Material(), this->FESpace(), q_kernel);
 
-    MFEM_VERIFY(kernel_,
+    MFEM_VERIFY(kernel,
         "AdjointSimulation::CreateKernel: factory returned nullptr for material "
         << MaterialTypeToString(this->Material().GetType()));
+    if (this->config_ && this->config_->GetPseudoHessian() == "none") {
+        kernel->DropHessian();
+    }
 }
 
 // =============================================================================
-// WriteSummaryToFile — extends base class with Revolve info
+// WriteSummaryToFile — extends base class with checkpoint info
 // =============================================================================
 
 template<int Dim>
@@ -680,22 +513,24 @@ void AdjointSimulation<Dim>::WriteSummaryToFile(
     // Base class summary (MPI collective)
     SimulationFacade<Dim>::WriteSummaryToFile(filepath, timing);
 
-    // Append Revolve info + per-phase breakdown (root only).
+    // Append checkpoint info + per-phase breakdown (root only).
     if (this->IsRoot()) {
         std::ofstream ofs(filepath, std::ios::app);
 
         if (!misfit_only_) {
-            int nforw = Revolve::NumForw(this->NumSteps(), num_checkpoints_);
-            double expense = Revolve::Expense(this->NumSteps(), num_checkpoints_);
-            ofs << "\nCheckpointing (Revolve):\n";
-            ofs << "  Checkpoints: " << num_checkpoints_ << "\n";
+            const std::int64_t nforw =
+                CheckpointForwardSteps(this->NumSteps(), num_checkpoints_);
+            ofs << "\nCheckpointing:\n";
+            ofs << "  Checkpoints: " << num_checkpoints_
+                << (this->config_ && this->config_->GetCheckpointsOnHost()
+                        ? " (host memory)" : "") << "\n";
             ofs << "  Forward recomputations: " << nforw << "\n";
             ofs << "  Expected slowdown: " << std::fixed
-                << std::setprecision(2) << expense << "x\n";
+                << std::setprecision(2) << double(nforw) / this->NumSteps() << "x\n";
         }
 
         // Per-phase breakdown for this shot's forward+adjoint sweep.
-        double t_io_total = t_io_kernel_ + t_io_synthetic_ + t_io_misfit_;
+        double t_io_total = t_io_kernel_ + run_->synthetic_write_s + t_io_misfit_;
         double t_compute  = t_forward_advance_ + t_adjoint_replay_ + t_adjstep_;
         double t_ckpt_io  = t_save_ + t_restore_ + t_snapshot_;
         double t_accounted = t_compute + t_ckpt_io + t_io_total;
@@ -723,7 +558,7 @@ void AdjointSimulation<Dim>::WriteSummaryToFile(
             ofs << std::setprecision(3);
             ofs << "  Checkpoint IO:         " << t_ckpt_io
                 << "  (" << std::setprecision(1) << pct(t_ckpt_io)
-                << "%, save=" << n_takeshot_
+                << "%, save=" << n_save_
                 << " restore=" << n_restore_ << ")\n";
             ofs << std::setprecision(3);
             ofs << "  Kernel BP write:       " << t_io_kernel_
@@ -736,9 +571,9 @@ void AdjointSimulation<Dim>::WriteSummaryToFile(
                 << "%, " << n_forward_steps_ << " steps)\n";
         }
         ofs << std::setprecision(3);
-        ofs << "  Synthetic HDF5 write:  " << t_io_synthetic_
-            << "  (" << std::setprecision(1) << pct(t_io_synthetic_)
-            << "%, " << n_synthetic_writes_ << " writes)\n";
+        ofs << "  Synthetic HDF5 write:  " << run_->synthetic_write_s
+            << "  (" << std::setprecision(1) << pct(run_->synthetic_write_s)
+            << "%, " << run_->synthetic_writes << " writes)\n";
         ofs << std::setprecision(3);
         ofs << "  Misfit file write:     " << t_io_misfit_
             << "  (" << std::setprecision(1) << pct(t_io_misfit_)

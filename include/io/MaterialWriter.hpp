@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file MaterialWriter.hpp
  * @brief Material field visualization output
@@ -12,6 +13,7 @@
 
 #include "config/ConfigTypes.hpp"
 #include "material/MaterialBase.hpp"
+
 #include <mfem.hpp>
 #include <string>
 #include <vector>
@@ -20,11 +22,6 @@
 namespace SEM {
 
 using namespace mfem;
-
-class ElasticMaterialBase2D;
-class ElasticMaterialBase3D;
-class AcousticMaterialBase2D;
-class AcousticMaterialBase3D;
 
 /**
  * @class MaterialWriter
@@ -40,7 +37,8 @@ public:
     /**
      * @brief Write material fields based on configuration
      * @param material Material object (elastic or acoustic)
-     * @param fes Scalar finite element space for material fields (vdim=1)
+     * @param fes The scalar space of the run (vdim=1); the fields are drawn on
+     *            an L2 Gauss-Lobatto space of its order on its mesh
      * @param config Material output configuration
      * @param output_dir Base output directory
      * @param comm MPI communicator
@@ -54,6 +52,13 @@ public:
 private:
     /// Collect fields for IsotropicElastic (2D and 3D)
     static void CollectIsotropicElastic(
+        const MaterialBase& material,
+        ParFiniteElementSpace& fes,
+        const MaterialOutputConfig& config,
+        std::vector<std::pair<std::string, std::unique_ptr<ParGridFunction>>>& fields);
+
+    /// Collect fields for AnisotropicElastic (2D): c11 ... c55, rho
+    static void CollectAnisotropicElastic(
         const MaterialBase& material,
         ParFiniteElementSpace& fes,
         const MaterialOutputConfig& config,

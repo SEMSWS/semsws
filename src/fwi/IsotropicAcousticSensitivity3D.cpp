@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file IsotropicAcousticSensitivity3D.cpp
  * @brief Hand-written sensitivity kernel for 3D isotropic acoustic.
@@ -12,11 +13,14 @@
 #include "fwi/IsotropicAcousticSensitivity3D.hpp"
 #include "util/FESOrder.hpp"
 #include "integ/core/SEMKernelDispatch.hpp"
+#include "integ/core/SEMElementGradient.hpp"
 #include "common/GpuMacros.hpp"
 #include <mfem.hpp>
-#include "io/ADIOS2IO.hpp"
+#include "material/ADIOS2IO.hpp"
+#include "material/attenuation/ConstantQFit.hpp"
 
 #include <cmath>
+#include <type_traits>
 #include <iomanip>
 #include <sstream>
 
@@ -28,10 +32,8 @@ namespace SEM {
 
 IsotropicAcousticSensitivity3D::IsotropicAcousticSensitivity3D(
     ParFiniteElementSpace& fes,
-    const MaterialField3D& kappa,
-    const MaterialField3D& inv_rho,
-    const MaterialField3D* unrelaxed_correction)
-    : fes_(&fes)
+    const IsotropicAcousticMaterial3D& material, bool q_kernel)
+    : material_(material), fes_(&fes)
 {
     const int order = SafeFESOrder(fes);
     ngll_ = order + 1;
@@ -39,65 +41,51 @@ IsotropicAcousticSensitivity3D::IsotropicAcousticSensitivity3D(
 
     const int total_gll = ngll_ * ngll_ * ngll_ * ne_;
 
-    geom_.Compute(fes);
-    dofs_.ComputeScalar(fes, order);
-    geom_.EnableDevice();
-    geom_.SyncToDevice();
-    dofs_.EnableDevice();
-    dofs_.SyncToDevice();
+    geom_ = SharedGeometry(fes, own_geom_);
+    dofs_ = SharedDofs(fes, own_dofs_);
 
     auto alloc_dev = [&](Vector& v) {
         v.SetSize(total_gll);
         v.UseDevice(true);
     };
 
-    alloc_dev(vp_coeff_);
-    alloc_dev(inv_rho_);
-    InitCoefficients(kappa, inv_rho, unrelaxed_correction);
 
     alloc_dev(vp_kernel_);  vp_kernel_  = 0.0;
     alloc_dev(rho_kernel_); rho_kernel_ = 0.0;
     alloc_dev(vp_hessian_); vp_hessian_ = 0.0;
     alloc_dev(rho_hessian_); rho_hessian_ = 0.0;
-}
 
-// =============================================================================
-// InitCoefficients
-// =============================================================================
-
-void IsotropicAcousticSensitivity3D::InitCoefficients(
-    const MaterialField3D& kappa, const MaterialField3D& inv_rho,
-    const MaterialField3D* unrelaxed_correction)
-{
-    const int total_gll = ngll_ * ngll_ * ngll_ * ne_;
-
-    // c_vp = 2/(c·ρ·Vp_user³) with Vp_user = sqrt(κ_u/(c·ρ)); for pure acoustic
-    // (c ≡ 1) this reduces to 2/(ρ·Vp³). Mirrors the 2D hand implementation.
+    // Memory-term state; see the 2D constructor for the Save-time factor.
+    has_mem_ = material.HasAttenuation() && material.UnrelaxedCorrectionKappa();
+    q_out_ = has_mem_ && q_kernel;
+    if (!has_mem_) return;
+    n_units_ = material.AttenuationNumUnits();
+    f0_ = material.AttenuationF0();
+    qk_.SetSize(total_gll);
     {
-        const real_t* d_kappa   = kappa.Read();
-        const real_t* d_inv_rho = inv_rho.Read();
-        const real_t* d_corr    = unrelaxed_correction ? unrelaxed_correction->Read()
-                                                         : nullptr;
-        real_t* d_vp_coeff      = vp_coeff_.Write();
-        mfem::forall(total_gll, [=] MFEM_HOST_DEVICE (int i) {
-            const real_t k_u   = d_kappa[i];
-            const real_t ir    = d_inv_rho[i];
-            const real_t rho   = 1.0 / ir;
-            const real_t c_corr = d_corr ? d_corr[i] : 1.0;
-            const real_t k_user = k_u / c_corr;
-            const real_t vp2    = k_user * ir;
-            const real_t vp     = sqrt(vp2);
-            const real_t rho_vp3 = rho * vp2 * vp;
-            const real_t c      = 2.0 / (c_corr * rho_vp3);
-            d_vp_coeff[i] = c;
-        });
+        const real_t* d_qk = material.Qkappa().Data().HostRead();
+        real_t* h_qk = qk_.HostWrite();
+        for (int i = 0; i < total_gll; ++i) h_qk[i] = d_qk[i];
     }
-    {
-        const real_t* d_src = inv_rho.Read();
-        real_t* d_dst = inv_rho_.Write();
-        mfem::forall(total_gll, [=] MFEM_HOST_DEVICE (int i) {
-            d_dst[i] = d_src[i];
-        });
+    auto alloc = [&](Vector& v, int n) {
+        v.SetSize(n); v.UseDevice(true); v = 0.0;
+    };
+    if (!q_out_) return;
+    alloc(k_qk_, total_gll);
+    alloc(coeff_qk_, total_gll);
+
+    const real_t* h_qk  = qk_.HostRead();
+    const real_t* h_kap = material.Kappa().Data().HostRead();
+    const real_t* h_ir  = material.InvRho().Data().HostRead();
+    const real_t* h_c   = material.UnrelaxedCorrectionKappa()->Data().HostRead();
+    real_t* h_cqk = coeff_qk_.HostWrite();
+    const real_t fmin = QFitBandMin(f0_), fmax = QFitBandMax(f0_);
+    QFitMemo fit(n_units_, fmin, fmax);
+    for (int i = 0; i < total_gll; ++i) {
+        const real_t U = h_c[i];
+        const real_t vp_user = std::sqrt((h_kap[i] / U) * h_ir[i]);
+        const QFit& p = fit.At(h_qk[i]).p;
+        h_cqk[i] = p.d_unrelaxed_correction_d_qinv * vp_user / (2.0 * U);
     }
 }
 
@@ -108,11 +96,22 @@ void IsotropicAcousticSensitivity3D::InitCoefficients(
 void IsotropicAcousticSensitivity3D::Reset() {
     vp_kernel_  = 0.0;
     rho_kernel_ = 0.0;
+    // xi is a per-sweep quantity: its terminal condition is zero at t = T.
+    if (has_mem_) {
+        mult_.Reset();
+        if (q_out_) { k_qk_ = 0.0; }
+    }
 }
 
 void IsotropicAcousticSensitivity3D::ResetHessian() {
     vp_hessian_  = 0.0;
     rho_hessian_ = 0.0;
+}
+
+void IsotropicAcousticSensitivity3D::DropHessian() {
+    hessian_ = false;
+    vp_hessian_.Destroy();
+    rho_hessian_.Destroy();
 }
 
 // =============================================================================
@@ -121,80 +120,85 @@ void IsotropicAcousticSensitivity3D::ResetHessian() {
 
 void IsotropicAcousticSensitivity3D::Accumulate(
     const Vector& fwd_p, const Vector& fwd_a,
-    const Vector& adj_p, real_t dt)
+    const Vector& adj_p, real_t dt, const AttenuationFields* att)
 {
-    SEM_DISPATCH_NGLL_3D(ngll_, AccumulateVpKernel, fwd_a, adj_p, dt);
-    SEM_DISPATCH_NGLL_3D(ngll_, AccumulateRhoKernel, fwd_p, adj_p, dt);
-}
-
-// =============================================================================
-// Vp Kernel: K_Vp -= 2/(ρ·Vp³) · p̈_fwd · p_adj · dt   (pointwise)
-// =============================================================================
-
-template <int NGLL>
-void IsotropicAcousticSensitivity3D::AccumulateVpKernel(
-    const Vector& fwd_a, const Vector& adj_p, real_t dt)
-{
-    const int ne = ne_;
-
-    const real_t* d_fwd_a = fwd_a.Read();
-    const real_t* d_adj_p = adj_p.Read();
-    real_t* d_kernel  = vp_kernel_.ReadWrite();
-    real_t* d_hessian = vp_hessian_.ReadWrite();
-
-    auto gather_map = dofs_.ViewGatherMap();
-    auto vp_coeff   = Reshape(vp_coeff_.Read(), ngll_, ngll_, ngll_, ne_);
-
-    mfem::forall_3D(ne, NGLL, NGLL, NGLL, [=] MFEM_HOST_DEVICE (int ei) {
-        MFEM_FOREACH_THREAD(iz, z, NGLL) {
-            MFEM_FOREACH_THREAD(iy, y, NGLL) {
-                MFEM_FOREACH_THREAD(ix, x, NGLL) {
-                    const int gll_idx   = gather_map(ix, iy, iz, ei);
-                    const int local_idx =
-                        ix + iy * NGLL + iz * NGLL * NGLL
-                        + ei * NGLL * NGLL * NGLL;
-
-                    const real_t c_vp  = vp_coeff(ix, iy, iz, ei);
-                    const real_t a_fwd = d_fwd_a[gll_idx];
-                    const real_t p_adj = d_adj_p[gll_idx];
-
-                    d_kernel[local_idx]  -= c_vp * a_fwd * p_adj * dt;
-                    d_hessian[local_idx] += a_fwd * a_fwd * dt;
-                }
-            }
+    if (att && has_mem_) {
+        if (!mult_.Built()) {
+            mult_.Build(*fes_, dofs_->gather_map.HostRead(), GllMeasure(*geom_),
+                        qk_.HostRead(), n_units_, f0_, dt, q_out_);
         }
-    });
+        // State is [mem | R_old], R_old = -G (RelaxAssembledRHS).
+        MFEM_VERIFY(att->fwd_mem.Size() == mult_.NumNodes() * (n_units_ + 1),
+            "IsotropicAcousticSensitivity3D: attenuation state of "
+            << att->fwd_mem.Size() << " does not match vsize*(n_units+1)");
+        mult_.Advance(att->adj_p);
+        SEM_DISPATCH_NGLL_3D(ngll_, AccumulateKernel, fwd_p, fwd_a, adj_p, dt, att,
+                             std::true_type{});
+    } else {
+        SEM_DISPATCH_NGLL_3D(ngll_, AccumulateKernel, fwd_p, fwd_a, adj_p, dt, nullptr,
+                             std::false_type{});
+    }
 }
 
 // =============================================================================
-// ρ Kernel: K_ρ -= (1/ρ²) · ∇p_fwd · ∇p_adj · dt   (3-axis gradient)
+// AccumulateKernel<NGLL> -- every term of one step, one element pass
+//
+//   K_Vp -= 2/(ρ·Vp³) · p̈_fwd · p_adj · dt   (pointwise)
+//   K_ρ  -= (1/ρ²) · ∇p_fwd · ∇p_adj · dt     (3-axis gradient)
+//
+// and with attenuation the rho kernel against Xi and the nodal 1/Q product,
+// as in IsotropicAcousticSensitivity2D::AccumulateKernel.
 // =============================================================================
 
-template <int NGLL>
-void IsotropicAcousticSensitivity3D::AccumulateRhoKernel(
-    const Vector& fwd_p, const Vector& adj_p, real_t dt)
+template <int NGLL, class Att>
+void IsotropicAcousticSensitivity3D::AccumulateKernel(
+    const Vector& fwd_p, const Vector& fwd_a,
+    const Vector& adj_p, real_t dt, const AttenuationFields* att, Att)
 {
+    constexpr bool ATT = Att::value;
     const int ne = ne_;
+    const int n_units = n_units_;
 
     const real_t* d_fwd_p = fwd_p.Read();
+    const real_t* d_fwd_a = fwd_a.Read();
     const real_t* d_adj_p = adj_p.Read();
-    real_t* d_kernel     = rho_kernel_.ReadWrite();
-    real_t* d_rho_hess   = rho_hessian_.ReadWrite();
+    real_t* d_vp_kernel  = vp_kernel_.ReadWrite();
+    real_t* d_rho_kernel = rho_kernel_.ReadWrite();
+    real_t* d_vp_hessian = hessian_ ? vp_hessian_.ReadWrite() : nullptr;
+    real_t* d_rho_hess   = hessian_ ? rho_hessian_.ReadWrite() : nullptr;
 
-    auto gather_map = dofs_.ViewGatherMap();
-    auto inv_rho    = Reshape(inv_rho_.Read(), ngll_, ngll_, ngll_, ne_);
-    auto invJP      = geom_.ViewInvJPacked();
-    auto dshape     = geom_.ViewDShape();
+    auto gather_map = dofs_->ViewGatherMap();
+    auto invJP      = geom_->ViewInvJPacked();
+    auto dshape     = geom_->ViewDShape();
+
+    // Memory state, all nodal: Xi and the S_l (AcousticMemoryMultipliers),
+    // the forward's R_old after its mem, and V.
+    const int n_nodes = mult_.NumNodes();
+    const real_t* d_X   = ATT ? mult_.X.Read() : nullptr;
+    // The Q kernel's terms ride along only when it is wanted.
+    const bool do_q = ATT && q_out_;
+    const real_t* d_rold = do_q ? att->fwd_mem.Read() + n_nodes * n_units : nullptr;
+    const real_t* d_S   = do_q ? mult_.S.Read() : nullptr;
+    const real_t* d_vol = do_q ? mult_.vol.Read() : nullptr;
+    const real_t* d_rsc = do_q ? mult_.rsc.Read() : nullptr;
+    real_t* d_kqk = do_q ? k_qk_.ReadWrite() : nullptr;
 
     mfem::forall_3D(ne, NGLL, NGLL, NGLL, [=] MFEM_HOST_DEVICE (int ei) {
+        // Every variable the attenuation branches read is named here, outside
+        // them: nvcc refuses an extended lambda's first capture of a variable
+        // inside an `if constexpr`. Naming one generates no code.
+        (void)d_X; (void)d_rold; (void)d_S; (void)d_vol; (void)d_rsc;
+        (void)d_kqk; (void)do_q; (void)n_nodes; (void)n_units;
+
         MFEM_SHARED real_t s_fwd[NGLL][NGLL][NGLL];
         MFEM_SHARED real_t s_adj[NGLL][NGLL][NGLL];
-        MFEM_SHARED real_t s_hprime[NGLL][NGLL];
+        MFEM_SHARED real_t s_xi[Att::value ? NGLL : 1][NGLL][NGLL];
+        MFEM_SHARED real_t s_dshape[NGLL][NGLL];
 
         if (MFEM_THREAD_ID(z) == 0) {
             MFEM_FOREACH_THREAD(iy, y, NGLL) {
                 MFEM_FOREACH_THREAD(ix, x, NGLL) {
-                    s_hprime[ix][iy] = dshape(iy, ix);
+                    s_dshape[ix][iy] = dshape(iy, ix);
                 }
             }
         }
@@ -205,6 +209,7 @@ void IsotropicAcousticSensitivity3D::AccumulateRhoKernel(
                     const int gll_idx = gather_map(ix, iy, iz, ei);
                     s_fwd[iz][iy][ix] = d_fwd_p[gll_idx];
                     s_adj[iz][iy][ix] = d_adj_p[gll_idx];
+                    if constexpr (Att::value) { s_xi[iz][iy][ix] = d_X[gll_idx]; }
                 }
             }
         }
@@ -213,25 +218,25 @@ void IsotropicAcousticSensitivity3D::AccumulateRhoKernel(
         MFEM_FOREACH_THREAD(iz, z, NGLL) {
             MFEM_FOREACH_THREAD(iy, y, NGLL) {
                 MFEM_FOREACH_THREAD(ix, x, NGLL) {
-                    real_t dfwd_xi = 0, dfwd_eta = 0, dfwd_zeta = 0;
-                    real_t dadj_xi = 0, dadj_eta = 0, dadj_zeta = 0;
+                    const int gll_idx   = gather_map(ix, iy, iz, ei);
+                    const int local_idx =
+                        ix + iy * NGLL + iz * NGLL * NGLL
+                        + ei * NGLL * NGLL * NGLL;
 
-                    SEM_NOUNROLL
-                    for (int k = 0; k < NGLL; ++k) {
-                        const real_t hp_x = s_hprime[ix][k];
-                        dfwd_xi  += s_fwd[iz][iy][k] * hp_x;
-                        dadj_xi  += s_adj[iz][iy][k] * hp_x;
+                    // Vp: a pointwise product (its factor is applied at Save).
+                    const real_t a_fwd = d_fwd_a[gll_idx];
+                    const real_t p_adj = s_adj[iz][iy][ix];
+                    d_vp_kernel[local_idx] -= a_fwd * p_adj * dt;
+                    if (d_vp_hessian) { d_vp_hessian[local_idx] += a_fwd * a_fwd * dt; }
 
-                        const real_t hp_y = s_hprime[iy][k];
-                        dfwd_eta += s_fwd[iz][k][ix] * hp_y;
-                        dadj_eta += s_adj[iz][k][ix] * hp_y;
 
-                        const real_t hp_z = s_hprime[iz][k];
-                        dfwd_zeta += s_fwd[k][iy][ix] * hp_z;
-                        dadj_zeta += s_adj[k][iy][ix] * hp_z;
-                    }
+                    real_t g_xi[2], g_eta[2], g_zeta[2];
+                    ReferenceGradient3D(NGLL, SharedFields3D<NGLL, 2>{{s_fwd, s_adj}},
+                                        SharedBasis<NGLL>{s_dshape}, ix, iy, iz, g_xi, g_eta, g_zeta);
+                    const real_t dfwd_xi = g_xi[0], dfwd_eta = g_eta[0], dfwd_zeta = g_zeta[0];
+                    const real_t dadj_xi = g_xi[1], dadj_eta = g_eta[1], dadj_zeta = g_zeta[1];
 
-                    // Packed invJ: comp 0-8 = invJ row-major, 9 = detJ (unused here).
+                    // Packed invJ: comp 0-8 = invJ row-major, 9 = detJ.
                     const real_t j0 = invJP(0, ix, iy, iz, ei);
                     const real_t j1 = invJP(1, ix, iy, iz, ei);
                     const real_t j2 = invJP(2, ix, iy, iz, ei);
@@ -255,12 +260,32 @@ void IsotropicAcousticSensitivity3D::AccumulateRhoKernel(
                     const real_t grad_sq_f =
                         dfwd_dx * dfwd_dx + dfwd_dy * dfwd_dy + dfwd_dz * dfwd_dz;
 
-                    const int local_idx =
-                        ix + iy * NGLL + iz * NGLL * NGLL
-                        + ei * NGLL * NGLL * NGLL;
-                    const real_t ir = inv_rho(ix, iy, iz, ei);
-                    d_kernel[local_idx]   -= ir * ir * grad_dot * dt;
-                    d_rho_hess[local_idx] += grad_sq_f * dt;
+                    d_rho_kernel[local_idx] -= grad_dot * dt;
+                    if (d_rho_hess) { d_rho_hess[local_idx] += grad_sq_f * dt; }
+
+                    if constexpr (Att::value) {
+                        // The memory path: the same rho kernel against Xi.
+                        real_t x_xi[1], x_eta[1], x_zeta[1];
+                        ReferenceGradient3D(NGLL, SharedFields3D<NGLL, 1>{{s_xi}},
+                                            SharedBasis<NGLL>{s_dshape}, ix, iy, iz, x_xi, x_eta, x_zeta);
+                        const real_t dxi_xi = x_xi[0], dxi_eta = x_eta[0], dxi_zeta = x_zeta[0];
+                        const real_t dxi_dx = dxi_xi * j0 + dxi_eta * j3 + dxi_zeta * j6;
+                        const real_t dxi_dy = dxi_xi * j1 + dxi_eta * j4 + dxi_zeta * j7;
+                        const real_t dxi_dz = dxi_xi * j2 + dxi_eta * j5 + dxi_zeta * j8;
+                        const real_t xi_dot =
+                            dfwd_dx * dxi_dx + dfwd_dy * dxi_dy + dfwd_dz * dxi_dz;
+                        d_rho_kernel[local_idx] -= xi_dot * dt;
+
+                        if (do_q) {
+                            // dJ/d(1/Q), with G = -R_old.
+                            real_t xir = 0.0;
+                            for (int l = 0; l < n_units; l++) {
+                                xir += d_rsc[l + n_units * local_idx]
+                                     * d_S[gll_idx + n_nodes * l];
+                            }
+                            d_kqk[local_idx] -= xir * d_rold[gll_idx] / d_vol[gll_idx] * dt;
+                        }
+                    }
                 }
             }
         }
@@ -274,79 +299,61 @@ void IsotropicAcousticSensitivity3D::AccumulateRhoKernel(
 void IsotropicAcousticSensitivity3D::Save(
     const std::string& dir, ParMesh& /*mesh*/, int source_id)
 {
-    const int total = ngll_ * ngll_ * ngll_ * ne_;
-
-    MaterialField3D vp_field(ne_, ngll_, ngll_, ngll_);
-    MaterialField3D rho_field(ne_, ngll_, ngll_, ngll_);
-
-    {
-        const real_t* h_src = vp_kernel_.HostRead();
-        real_t* h_dst = vp_field.HostWrite();
-        for (int i = 0; i < total; ++i) h_dst[i] = h_src[i];
-    }
-    {
-        const real_t* h_src = rho_kernel_.HostRead();
-        real_t* h_dst = rho_field.HostWrite();
-        for (int i = 0; i < total; ++i) h_dst[i] = h_src[i];
-    }
-
-    std::ostringstream oss;
-    oss << "_src" << std::setfill('0') << std::setw(3) << source_id;
-    const std::string suffix = oss.str();
-    const std::string mesh_path = dir + "/mesh.mesh";
-
+    // Back to SI from a scaled run (simulation.scaling); 1 otherwise.
+    const Vector vp_kernel_si = InUnits(vp_kernel_, KernelUnit(2));
+    const Vector rho_kernel_si = InUnits(rho_kernel_, KernelUnit(0));
     MPI_Comm comm = fes_->GetComm();
-    SaveFieldBP(dir + "/kernel_vp"  + suffix + ".bp", "data", vp_field,  mesh_path, comm);
-    SaveFieldBP(dir + "/kernel_rho" + suffix + ".bp", "data", rho_field, mesh_path, comm);
+
+    // K_Vp, and K_ρ at fixed Vp, the variable update_model steps.
+    std::vector<Vector> kp;
+    material_.ChainToParameters(vp_kernel_si.HostRead(), rho_kernel_si.HostRead(),
+                                /*hessian=*/false, kp);
+    WriteParameters<3>(dir + "/kernel_", material_.ParameterNames(), kp, source_id, ne_, comm);
+
+    if (!q_out_) return;
+
+    // dJ/d(1/Qkappa): the memory-constraint part plus dU/d(1/Q) moving the
+    // stored modulus, a chain rule on K_vp (see the 2D Save).
+    MaterialField3D qk_field(ne_, ngll_, ngll_, ngll_);
+    const int total = k_qk_.Size();
+    const Vector k_qk_si = InUnits(k_qk_, KernelUnit(0) * StiffnessUnit());
+    const real_t* h_kqk = k_qk_si.HostRead();
+    const real_t* h_cqk = coeff_qk_.HostRead();
+    const real_t* h_kvp = kp[0].HostRead();
+    real_t* h_qk = qk_field.HostWrite();
+    for (int i = 0; i < total; ++i) h_qk[i] = h_kqk[i] + h_cqk[i] * h_kvp[i];
+    WriteField(dir + "/kernel_qinv_kappa" + SourceSuffix(source_id) + ".bp", "data", qk_field, comm);
 }
 
 void IsotropicAcousticSensitivity3D::SaveHessian(
     const std::string& dir, ParMesh& /*mesh*/, int source_id)
 {
-    const int total = ngll_ * ngll_ * ngll_ * ne_;
+    if (!hessian_) { return; }
+    // Back to SI from a scaled run (simulation.scaling); 1 otherwise.
+    const Vector vp_hessian_si = InUnits(vp_hessian_, HessianUnit(2));
+    const Vector rho_hessian_si = InUnits(rho_hessian_, HessianUnit(0));
 
-    MaterialField3D vp_h(ne_, ngll_, ngll_, ngll_);
-    MaterialField3D rho_h(ne_, ngll_, ngll_, ngll_);
-
-    const real_t* h_vp_src  = vp_hessian_.HostRead();
-    const real_t* h_rho_src = rho_hessian_.HostRead();
-    const real_t* h_c_vp    = vp_coeff_.HostRead();
-    const real_t* h_ir      = inv_rho_.HostRead();
-    real_t* h_vp_dst  = vp_h.HostWrite();
-    real_t* h_rho_dst = rho_h.HostWrite();
-    for (int i = 0; i < total; ++i) {
-        const real_t c  = h_c_vp[i];
-        const real_t ir = h_ir[i];
-        h_vp_dst[i]  = c * c * h_vp_src[i];
-        h_rho_dst[i] = ir * ir * h_rho_src[i];
-    }
-
-    std::ostringstream oss;
-    oss << "_src" << std::setfill('0') << std::setw(3) << source_id;
-    const std::string suffix = oss.str();
-    const std::string mesh_path = dir + "/mesh.mesh";
-
-    MPI_Comm comm = fes_->GetComm();
-    SaveFieldBP(dir + "/hessian_vp"  + suffix + ".bp", "data", vp_h,  mesh_path, comm);
-    SaveFieldBP(dir + "/hessian_rho" + suffix + ".bp", "data", rho_h, mesh_path, comm);
+    std::vector<Vector> hp;
+    material_.ChainToParameters(vp_hessian_si.HostRead(), rho_hessian_si.HostRead(),
+                                /*hessian=*/true, hp);
+    WriteParameters<3>(dir + "/hessian_", material_.ParameterNames(), hp, source_id, ne_,
+                       fes_->GetComm());
 }
 
 // =============================================================================
 // NGLL instantiations
 // =============================================================================
 
-#define INSTANTIATE_VP_3D(NGLL) \
-    template void IsotropicAcousticSensitivity3D::AccumulateVpKernel<NGLL>( \
-        const Vector&, const Vector&, real_t);
+#define INSTANTIATE_ACOUSTIC_SENS_3D(NGLL) \
+    template void IsotropicAcousticSensitivity3D::AccumulateKernel<NGLL>( \
+        const Vector&, const Vector&, const Vector&, real_t, \
+        const AttenuationFields*, std::false_type); \
+    template void IsotropicAcousticSensitivity3D::AccumulateKernel<NGLL>( \
+        const Vector&, const Vector&, const Vector&, real_t, \
+        const AttenuationFields*, std::true_type);
 
-#define INSTANTIATE_RHO_3D(NGLL) \
-    template void IsotropicAcousticSensitivity3D::AccumulateRhoKernel<NGLL>( \
-        const Vector&, const Vector&, real_t);
+SEM_INSTANTIATE_NGLL_3D(INSTANTIATE_ACOUSTIC_SENS_3D)
 
-SEM_INSTANTIATE_NGLL_3D(INSTANTIATE_VP_3D)
-SEM_INSTANTIATE_NGLL_3D(INSTANTIATE_RHO_3D)
-
-#undef INSTANTIATE_VP_3D
-#undef INSTANTIATE_RHO_3D
+#undef INSTANTIATE_ACOUSTIC_SENS_3D
 
 }  // namespace SEM

@@ -1,22 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Builds a Runner and BindingPolicy from a RunConfig."""
 
 from __future__ import annotations
 
-from typing import Optional
-
 from ..core.run_config import RunConfig
+from ..scripts import script_path
 from .binding import BindingPolicy
 from .local import LocalRunner
 from .mpi_direct import MpiDirectRunner
 from .resources import Allocation, detect_allocation
 
 
-def binding_policy_from(rc: RunConfig) -> BindingPolicy:
+def binding_policy_from(rc: RunConfig, *, report_affinity: bool = False) -> BindingPolicy:
+    """The run's binding. With `report_affinity` each rank prints its CPU
+    affinity, an [AFF] line (`placement.parse`), before the program."""
+    wrapper = list(rc.binding.rank_wrapper) if rc.binding.rank_wrapper is not None else None
+    if report_affinity:
+        wrapper = [*(wrapper or []), str(script_path("report_affinity.sh"))]
     return BindingPolicy(
         extra_launcher_args=dict(rc.binding.extra_launcher_args),
-        rank_wrapper=(list(rc.binding.rank_wrapper)
-                      if rc.binding.rank_wrapper is not None else None),
+        rank_wrapper=wrapper,
         extra_env=dict(rc.binding.extra_env),
+        bind=rc.bind,
+        shared_memory_btl=rc.shared_memory_btl,
     )
 
 
@@ -53,6 +59,7 @@ def make_runner(rc: RunConfig):
             gpus_per_shot=gpus_per_shot,
             device_kind=device_kind,
             numa_aware=rc.numa_aware,
+            launcher=rc.effective_launcher(),
             allocation_override=allocation,
         )
     return MpiDirectRunner(
@@ -63,6 +70,7 @@ def make_runner(rc: RunConfig):
         max_concurrent_shots=rc.shots_per_job,
         device_kind=device_kind,
         numa_aware=rc.numa_aware,
+        launcher=rc.effective_launcher(),
         force_scheduler=rc.scheduler,
         allocation_override=allocation,
     )

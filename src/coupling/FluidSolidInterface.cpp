@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file FluidSolidInterface.cpp
  * @brief Fluid-solid interface gather/scatter implementation — see header for scope.
@@ -11,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 namespace SEM {
@@ -22,36 +24,48 @@ using namespace mfem;
 // ---------------------------------------------------------------------------
 
 template<int Dim>
-int FluidSolidInterface<Dim>::DetectInterfaceAttribute(
+std::set<int> FluidSolidInterface<Dim>::DetectInterfaceAttributes(
     const ParMesh&    parent,
     const ParSubMesh& fluid_sub,
     const ParSubMesh& solid_sub)
 {
-    std::set<int> parent_bdrs;
-    for (int i = 0; i < parent.bdr_attributes.Size(); ++i) {
-        parent_bdrs.insert(parent.bdr_attributes[i]);
-    }
-    auto diff = [&](const ParSubMesh& sm) {
-        std::set<int> s;
-        for (int i = 0; i < sm.bdr_attributes.Size(); ++i) {
-            int a = sm.bdr_attributes[i];
-            if (!parent_bdrs.count(a)) s.insert(a);
-        }
-        return s;
-    };
-    const auto f_new = diff(fluid_sub);
-    const auto s_new = diff(solid_sub);
+    // The mesh says which boundary it is. Nothing else does: an interface is
+    // a face with a different element attribute on each side, and a face is
+    // not a boundary until something says so. An unmarked interface is
+    // refused rather than guessed.
+    MFEM_VERIFY(parent.bdr_attribute_sets.AttributeSetExists("fluid_solid"),
+                "the mesh does not name a fluid_solid boundary. An interface "
+                "has to be a boundary element to be named, absorbed at, or "
+                "stood on; the mesher marks it, and a mesh from elsewhere "
+                "needs a physical surface on the seam between the two "
+                "regions");
 
-    MFEM_VERIFY(f_new.size() == 1,
-                "fluid submesh auto-generated bdr attrs = " << f_new.size()
-                << "; expected exactly 1 (the fluid-solid interface).");
-    MFEM_VERIFY(s_new.size() == 1,
-                "solid submesh auto-generated bdr attrs = " << s_new.size()
-                << "; expected exactly 1.");
-    MFEM_VERIFY(*f_new.begin() == *s_new.begin(),
-                "fluid/solid submeshes disagree on interface bdr attr ("
-                << *f_new.begin() << " vs " << *s_new.begin() << ")");
-    return *f_new.begin();
+    // However many the mesh names. More than one is ordinary rather than
+    // exotic: a box of water over crust over magma over rock has three, and an
+    // Earth has the inner-core boundary and the core-mantle boundary. Taking
+    // only the first would leave the others with no exchange across them, and
+    // nothing would say so.
+    const Array<int>& named =
+        parent.bdr_attribute_sets.GetAttributeSet("fluid_solid");
+    MFEM_VERIFY(named.Size() >= 1,
+                "the mesh names fluid_solid but lists no attribute under it");
+
+    // Both sides inherit them: a face that is already a boundary keeps its
+    // number through the cut, which is measured in interior_boundary_test.
+    auto carries = [&](const ParSubMesh& sm, int attr) {
+        for (int i = 0; i < sm.bdr_attributes.Size(); ++i) {
+            if (sm.bdr_attributes[i] == attr) { return true; }
+        }
+        return false;
+    };
+    std::set<int> out;
+    for (int i = 0; i < named.Size(); ++i) {
+        MFEM_VERIFY(carries(fluid_sub, named[i]) && carries(solid_sub, named[i]),
+                    "the fluid_solid attribute " << named[i] << " is not on "
+                    "both sides of the cut");
+        out.insert(named[i]);
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -89,12 +103,13 @@ GetParentBdrEntityIDMap(const ParSubMesh& sm)
 /// can look up "the solid bdr face that shares parent face X" when walking
 /// the fluid side.
 std::map<int, int>
-BuildParentFaceToBdrMap(const ParSubMesh& sm, int interface_attr)
+BuildParentFaceToBdrMap(const ParSubMesh& sm,
+                        const std::set<int>& interface_attrs)
 {
     std::map<int, int> map;
     const auto& parent_face_ids = GetParentBdrEntityIDMap(sm);
     for (int be = 0; be < sm.GetNBE(); ++be) {
-        if (sm.GetBdrAttribute(be) != interface_attr) continue;
+        if (!interface_attrs.count(sm.GetBdrAttribute(be))) continue;
         const int face_idx   = sm.GetBdrElementFaceIndex(be);
         const int parent_fid = parent_face_ids[face_idx];
         map.emplace(parent_fid, face_idx);
@@ -106,21 +121,26 @@ BuildParentFaceToBdrMap(const ParSubMesh& sm, int interface_attr)
 
 template<int Dim>
 void FluidSolidInterface<Dim>::Setup(
-    ParMesh&               parent,
-    ParSubMesh&            fluid_sub,
-    ParSubMesh&            solid_sub,
-    int                    fluid_attr,
-    int                    solid_attr,
-    ParFiniteElementSpace& fluid_fes,
-    ParFiniteElementSpace& solid_fes)
+    ParMesh&                parent,
+    ParSubMesh&             fluid_sub,
+    ParSubMesh&             solid_sub,
+    const std::vector<int>& fluid_attrs,
+    const std::vector<int>& solid_attrs,
+    ParFiniteElementSpace&  fluid_fes,
+    ParFiniteElementSpace&  solid_fes)
 {
     parent_    = &parent;
     fluid_sub_ = &fluid_sub;
     solid_sub_ = &solid_sub;
     fluid_fes_ = &fluid_fes;
     solid_fes_ = &solid_fes;
-    fluid_attr_ = fluid_attr;
-    solid_attr_ = solid_attr;
+    fluid_attrs_.clear();
+    fluid_attrs_.insert(fluid_attrs.begin(), fluid_attrs.end());
+    solid_attrs_.clear();
+    solid_attrs_.insert(solid_attrs.begin(), solid_attrs.end());
+    MFEM_VERIFY(!fluid_attrs_.empty() && !solid_attrs_.empty(),
+                "fluid and solid domains must each claim at least one "
+                "element attribute");
 
     MFEM_VERIFY(fluid_fes.GetVDim() == 1,
                 "fluid FES must be scalar (vdim=1), got " << fluid_fes.GetVDim());
@@ -128,21 +148,98 @@ void FluidSolidInterface<Dim>::Setup(
                 "solid FES must be vector with vdim=" << Dim << ", got "
                 << solid_fes.GetVDim());
 
-    interface_attr_ = DetectInterfaceAttribute(parent, fluid_sub, solid_sub);
+    interface_attrs_ = DetectInterfaceAttributes(parent, fluid_sub, solid_sub);
+
+    // Every fluid/solid seam has to be marked, not merely every mark be a
+    // seam. `DetectInterfaceAttributes` checks that each named attribute is
+    // carried through the cut by both submeshes -- that the marks which exist
+    // are on both sides -- and never that they cover the seam. All three walks
+    // below are gated on the boundary attribute being one of them, so a parent
+    // face with a fluid element on one side and a solid element on the other
+    // and no `fluid_solid` boundary element is dropped by every one of them,
+    // in silence. The two sides then run uncoupled across it: a free surface
+    // for the fluid, a traction-free face for the solid, and a run that
+    // finishes and writes seismograms.
+    //
+    // The truth is already computed here -- the remote walk classifies a face
+    // purely from the two element attributes -- so this asks the same question
+    // of every face and refuses when the marks fall short of it.
+    {
+        std::set<int> marked;
+        auto collect = [&](const ParSubMesh& sm) {
+            const mfem::Array<int>& pf_ids = GetParentBdrEntityIDMap(sm);
+            for (int be = 0; be < sm.GetNBE(); ++be) {
+                if (!interface_attrs_.count(sm.GetBdrAttribute(be))) continue;
+                marked.insert(pf_ids[sm.GetBdrElementFaceIndex(be)]);
+            }
+        };
+        collect(fluid_sub);
+        collect(solid_sub);
+
+        int unmarked = 0;
+        for (int pf = 0; pf < parent.GetNumFaces(); ++pf) {
+            const auto info = parent.GetFaceInformation(pf);
+            if (!info.IsInterior()) continue;
+            if (info.element[0].location != Mesh::ElementLocation::Local) {
+                continue;
+            }
+            const int a0 = parent.GetAttribute(info.element[0].index);
+
+            int a1 = -1;
+            bool remote = false;
+            if (info.element[1].location == Mesh::ElementLocation::Local) {
+                a1 = parent.GetAttribute(info.element[1].index);
+            } else if (info.element[1].location ==
+                       Mesh::ElementLocation::FaceNbr) {
+                const int r = info.element[1].index;
+                if (r < 0 || r >= parent.face_nbr_elements.Size()) continue;
+                a1 = parent.face_nbr_elements[r]->GetAttribute();
+                remote = true;
+            } else {
+                continue;
+            }
+
+            const bool zero_is_fluid = fluid_attrs_.count(a0) != 0;
+            const bool zero_is_solid = solid_attrs_.count(a0) != 0;
+            const bool one_is_fluid  = fluid_attrs_.count(a1) != 0;
+            const bool one_is_solid  = solid_attrs_.count(a1) != 0;
+            if (!((zero_is_fluid && one_is_solid) ||
+                  (zero_is_solid && one_is_fluid))) {
+                continue;
+            }
+            // A face that spans two ranks is seen from both, so count it on
+            // the fluid side only and the total stays a face count.
+            if (remote && !zero_is_fluid) continue;
+            if (marked.count(pf)) continue;
+            unmarked++;
+        }
+
+        int total = 0;
+        MPI_Allreduce(&unmarked, &total, 1, MPI_INT, MPI_SUM,
+                      parent.GetComm());
+        MFEM_VERIFY(total == 0,
+            "FluidSolidInterface::Setup: " << total << " face(s) lie between a "
+            "fluid element and a solid element and carry no boundary element "
+            "in boundary.coupling.interface_attributes. Those faces would be "
+            "left uncoupled -- a free surface on one side and a traction-free "
+            "face on the other -- and the run would finish without saying so. "
+            "Mark the whole seam in the mesh, or move the attribute in "
+            "question to the other domain.");
+    }
 
     // Walk the fluid-side interface bdr faces and, for each,
     // look up the matching solid-side face via the parent face id.
     const auto solid_by_parent_face =
-        BuildParentFaceToBdrMap(solid_sub, interface_attr_);
+        BuildParentFaceToBdrMap(solid_sub, interface_attrs_);
 
     // Dimension-aware parent-entity map (see GetParentBdrEntityIDMap).
     const auto& fluid_pf = GetParentBdrEntityIDMap(fluid_sub);
 
-    // Build a scalar "coordinate grid function" on the fluid FES so we can
-    // read off the physical xyz of each fluid DOF (used for Quad positions
-    // cache + analytic-field tests). ProjectCoefficient once is cheaper
-    // than calling the element transformation per DOF.
-    ParGridFunction fluid_pos_gf(&fluid_fes, (real_t*)nullptr);
+    // A coordinate grid function on the fluid submesh, to read off the
+    // physical xyz of each fluid DOF (the QuadPositions cache, which the
+    // analytic-field tests compare bit for bit against fields projected the
+    // same way). ProjectCoefficient once is cheaper than calling the element
+    // transformation per DOF.
     ParFiniteElementSpace fluid_vec_fes(&fluid_sub, fluid_fes.FEColl(), Dim,
                                         mfem::Ordering::byNODES);
     ParGridFunction fluid_nodes(&fluid_vec_fes);
@@ -152,82 +249,64 @@ void FluidSolidInterface<Dim>::Setup(
     fluid_nodes.ProjectCoefficient(id_coef);
     const int fluid_nscalar = fluid_fes.GetNDofs();
 
-    // Build fluid/solid submesh DOF → parent DOF maps using MFEM's own
-    // SubMeshUtils::BuildVdofToVdofMap (the internal routine ParTransferMap
-    // uses). Crucially, we feed in the ACTUAL FES objects (fluid_fes is
-    // vdim=1 scalar H1, solid_fes is vdim=Dim vector H1) and match each
-    // side with a parent FES of the SAME vdim. Mixing vdims (e.g. using a
-    // freshly-built vdim=1 FES on solid_sub alongside solid_fes at vdim=Dim
-    // for DofToVDof) is not safe: MFEM does not promise the scalar-DOF
-    // numbering of two separately-constructed ParFESes with different
-    // vdim is identical, so the cross-lookup can land on the wrong VDOF.
+    // Submesh DOF -> parent scalar DOF, for the DOFs of the elements on
+    // Gamma_fs only. The pairing of a fluid DOF with its solid DOF, and the
+    // identity a remote face is ordered by, both go through the parent's
+    // numbering -- the one numbering both sides and every rank share -- but
+    // nothing off the interface is ever asked for. Element by element, as
+    // SubMeshUtils::BuildVdofToVdofMap does for a whole submesh: a submesh
+    // element's DOFs are its parent element's, in the same order. Scalar
+    // DOFs on both sides (GetElementDofs is per node whatever the vdim), so
+    // the solid's vector space needs no parent counterpart of its own.
     //
     // Reuse fluid_fes's FEColl for parent: fluid/solid/parent share the
     // same polynomial order on this H1 space, so the FECollection carries
     // only the order + continuity/space type and is interchangeable.
     ParFiniteElementSpace parent_scalar_fes(&parent, fluid_fes.FEColl(), 1,
                                             mfem::Ordering::byNODES);
-    ParFiniteElementSpace parent_vec_fes(&parent, fluid_fes.FEColl(), Dim,
-                                         mfem::Ordering::byNODES);
+    auto interface_to_parent = [&](const ParSubMesh& sm,
+                                   const ParFiniteElementSpace& fes) {
+        std::unordered_map<int, int> to_parent;
+        const Array<int>& parent_elem = sm.GetParentElementIDMap();
+        Array<int> sub_dofs, parent_dofs;
+        for (int be = 0; be < sm.GetNBE(); ++be) {
+            if (!interface_attrs_.count(sm.GetBdrAttribute(be))) continue;
+            int e = -1, info = 0;
+            sm.GetBdrElementAdjacentElement(be, e, info);
+            fes.GetElementDofs(e, sub_dofs);
+            parent_scalar_fes.GetElementDofs(parent_elem[e], parent_dofs);
+            MFEM_VERIFY(sub_dofs.Size() == parent_dofs.Size(),
+                        "submesh element " << e << " has " << sub_dofs.Size()
+                        << " DOFs and its parent element " << parent_dofs.Size());
+            for (int j = 0; j < sub_dofs.Size(); ++j) {
+                to_parent[mfem::FiniteElementSpace::DecodeDof(sub_dofs[j])] =
+                    mfem::FiniteElementSpace::DecodeDof(parent_dofs[j]);
+            }
+        }
+        return to_parent;
+    };
+    const std::unordered_map<int, int> fluid_to_parent =
+        interface_to_parent(fluid_sub, fluid_fes);
+    const std::unordered_map<int, int> solid_to_parent =
+        interface_to_parent(solid_sub, solid_fes);
+    std::unordered_map<int, int> parent_to_solid;
+    for (const auto& [sd, pd] : solid_to_parent) { parent_to_solid[pd] = sd; }
 
-    mfem::Array<int> fluid_to_parent_scalar;
-    mfem::SubMeshUtils::BuildVdofToVdofMap(
-        fluid_fes, parent_scalar_fes,
-        mfem::SubMesh::From::Domain,
-        fluid_sub.GetParentElementIDMap(),
-        fluid_to_parent_scalar);
-
-    mfem::Array<int> solid_to_parent_vdof;
-    mfem::SubMeshUtils::BuildVdofToVdofMap(
-        solid_fes, parent_vec_fes,
-        mfem::SubMesh::From::Domain,
-        solid_sub.GetParentElementIDMap(),
-        solid_to_parent_vdof);
-
-    // Invert solid_to_parent (VDOF level) so we can look up
-    // parent_vdof → solid_vdof directly.
-    std::map<int, int> parent_vdof_to_solid_vdof;
-    for (int i = 0; i < solid_to_parent_vdof.Size(); ++i) {
-        const int p = mfem::FiniteElementSpace::DecodeDof(
-            solid_to_parent_vdof[i]);
-        parent_vdof_to_solid_vdof[p] = i;
-    }
-    // parent_scalar_fes and parent_vec_fes share the same scalar DOF
-    // numbering for the same (mesh, FEColl). That's what makes the
-    // parent_vdof = parent_scalar + d * parent_nscalar arithmetic below
-    // valid (one-shot verified while developing; the identity-projection
-    // cross-check now lives in coupling_probe_interface).
-    const int parent_nscalar = parent_scalar_fes.GetNDofs();
-
-    // Per-submesh scalar-DOF → GLOBAL SCALAR TDOF maps on the parent FES.
-    // We use these in the remote-face path to impose a GLOBALLY CANONICAL
-    // ordering of a face's quadrature points (sort by global TDOF number)
-    // so the solid-owner's send buffer and the fluid-owner's recv buffer
-    // lay quads out in the same order — independent of any per-rank
-    // submesh LEX ordering quirks or per-rank parent-DOF renumbering.
-    //
-    // Important: parent_scalar_fes numbers LDOFs rank-locally, so the raw
-    // "parent_scalar_dof" L-index is NOT comparable across ranks. The
-    // GLOBAL SCALAR TDOF (HYPRE_BigInt) IS comparable — it's the HYPRE
-    // global row index shared by every rank that holds the DOF locally
-    // or as a ghost. GetGlobalScalarTDofNumber works on any LDOF,
-    // including ghosts, returning the same number on every rank.
-    const int solid_nscalar_global_map = solid_fes.GetNDofs();
-    std::vector<HYPRE_BigInt> fluid_submesh_to_parent_gtdof(fluid_fes.GetNDofs());
-    std::vector<HYPRE_BigInt> solid_submesh_to_parent_gtdof(solid_nscalar_global_map);
-    for (int k = 0; k < fluid_fes.GetNDofs(); ++k) {
-        const int parent_ldof = mfem::FiniteElementSpace::DecodeDof(
-            fluid_to_parent_scalar[k]);
-        fluid_submesh_to_parent_gtdof[k] =
-            parent_scalar_fes.GetGlobalScalarTDofNumber(parent_ldof);
-    }
-    for (int k = 0; k < solid_nscalar_global_map; ++k) {
-        const int parent_vd   = mfem::FiniteElementSpace::DecodeDof(
-            solid_to_parent_vdof[k]);
-        const int parent_ldof = parent_vd % parent_nscalar;
-        solid_submesh_to_parent_gtdof[k] =
-            parent_scalar_fes.GetGlobalScalarTDofNumber(parent_ldof);
-    }
+    // The GLOBAL scalar TDOF of a submesh DOF on the interface. The remote
+    // path uses it to impose a GLOBALLY CANONICAL ordering of a face's
+    // quadrature points (sort by global TDOF number) so the solid-owner's
+    // send buffer and the fluid-owner's recv buffer lay quads out in the same
+    // order -- independent of any per-rank submesh LEX ordering quirks or
+    // per-rank parent-DOF renumbering. The parent's LDOF numbering is rank
+    // local and not comparable across ranks; the global TDOF (the HYPRE row)
+    // is, ghosts included.
+    auto global_tdof = [&](const std::unordered_map<int, int>& to_parent,
+                           int sub_dof) -> HYPRE_BigInt {
+        const auto it = to_parent.find(sub_dof);
+        MFEM_VERIFY(it != to_parent.end(), "interface DOF " << sub_dof
+                    << " has no parent DOF: not on an interface element");
+        return parent_scalar_fes.GetGlobalScalarTDofNumber(it->second);
+    };
 
     // Temporary vectors — copy into the final flat storage at the end so the
     // cache layout stays packed.
@@ -272,7 +351,7 @@ void FluidSolidInterface<Dim>::Setup(
     }
 
     for (int be = 0; be < fluid_sub.GetNBE(); ++be) {
-        if (fluid_sub.GetBdrAttribute(be) != interface_attr_) continue;
+        if (!interface_attrs_.count(fluid_sub.GetBdrAttribute(be))) continue;
         const int fluid_face_idx = fluid_sub.GetBdrElementFaceIndex(be);
         const int parent_face    = fluid_pf[fluid_face_idx];
 
@@ -328,9 +407,7 @@ void FluidSolidInterface<Dim>::Setup(
 
         // Evaluate the face GLL integration rule once: for each IR point
         // record physical xyz, the area-weight w·|J|, and a UNIT normal
-        // oriented fluid→solid. Storing per-quad normals avoids the old
-        // "one normal per face" shortcut — safe for curved faces and any
-        // future non-conforming interfaces.
+        // oriented fluid→solid. Per-quad normals, so curved faces are right.
         const Geometry::Type fgeom = ftr->GetGeometryType();
         const IntegrationRule& ir  = gll_rules.Get(fgeom, 2 * order - 1);
         const int nq_ir = ir.GetNPoints();
@@ -374,30 +451,22 @@ void FluidSolidInterface<Dim>::Setup(
         //   - f_dofs[ lex_perm[lex_idx] ]  → the global fluid scalar DOF
         //   - ir_jw[ lex_idx ]             → its Jacobian-weight (direct index)
         //
-        // Scalar/vector FES handling: fluid is vdim=1 (scalar), solid is
-        // vdim=Dim (vector). We keep the two maps at their NATURAL vdims
-        // (fluid_to_parent_scalar, solid_to_parent_vdof) and bridge via the
-        // byNODES parent VDOF arithmetic parent_vdof_d = parent_scalar
-        // + d * parent_nscalar. That avoids any cross-vdim lookup that
-        // assumes identical scalar numbering between two freshly-built
-        // parallel FES instances with different vdim.
+        // The fluid DOF and the solid node at the same place share a parent
+        // scalar DOF; the solid's vector DOFs are that node's components.
         const real_t* fn = fluid_nodes.HostRead();
         for (int lex_idx = 0; lex_idx < nq_ir; ++lex_idx) {
             const int mfem_face_local = lex_perm[lex_idx];
             const int fluid_dof_idx   = f_dofs[mfem_face_local];
             tmp_fluid_dofs.push_back(fluid_dof_idx);
 
-            const int parent_scalar_dof = mfem::FiniteElementSpace::DecodeDof(
-                fluid_to_parent_scalar[fluid_dof_idx]);
+            const int parent_scalar_dof = fluid_to_parent.at(fluid_dof_idx);
+            auto it = parent_to_solid.find(parent_scalar_dof);
+            MFEM_VERIFY(it != parent_to_solid.end(),
+                        "fluid DOF " << fluid_dof_idx << " (parent scalar "
+                        << parent_scalar_dof << ") has no matching solid DOF. "
+                        "Non-conforming meshes?");
             for (int d = 0; d < Dim; ++d) {
-                const int parent_vdof = parent_scalar_dof + d * parent_nscalar;
-                auto it = parent_vdof_to_solid_vdof.find(parent_vdof);
-                MFEM_VERIFY(it != parent_vdof_to_solid_vdof.end(),
-                            "fluid DOF " << fluid_dof_idx << " (parent scalar "
-                            << parent_scalar_dof << ", component " << d
-                            << " → parent vdof " << parent_vdof << ") has no "
-                            "matching solid VDOF. Non-conforming meshes?");
-                tmp_solid_dofs.push_back(it->second);
+                tmp_solid_dofs.push_back(solid_fes.DofToVDof(it->second, d));
             }
 
             // Per-quad UNIT normal (fluid→solid), evaluated at THIS quad
@@ -448,9 +517,16 @@ void FluidSolidInterface<Dim>::Setup(
         const int remote_attr =
             parent.face_nbr_elements[remote_elem_idx]->GetAttribute();
         if (local_attr == remote_attr) continue;
-        const bool is_interface =
-            (local_attr == fluid_attr && remote_attr == solid_attr) ||
-            (local_attr == solid_attr && remote_attr == fluid_attr);
+        // Two different attributes are not enough: the face between two solid
+        // bands has them too, and is not an interface. Both sides have to fall
+        // on opposite domains, which with multi-attribute domains is a
+        // membership test rather than an equality.
+        const bool local_is_fluid  = fluid_attrs_.count(local_attr)  != 0;
+        const bool local_is_solid  = solid_attrs_.count(local_attr)  != 0;
+        const bool remote_is_fluid = fluid_attrs_.count(remote_attr) != 0;
+        const bool remote_is_solid = solid_attrs_.count(remote_attr) != 0;
+        const bool is_interface = (local_is_fluid && remote_is_solid) ||
+                                  (local_is_solid && remote_is_fluid);
         if (!is_interface) continue;
 
         int group = -1;
@@ -478,14 +554,13 @@ void FluidSolidInterface<Dim>::Setup(
     // before emitting into the flat record arrays. Caller supplies the
     // submesh→parent-scalar map for the side it's walking.
     auto build_face_cache =
-        [&](ParSubMesh& sm, int face_idx, const ParGridFunction& nodes_gf,
-            int nscalar_of_nodes,
+        [&](ParSubMesh& sm, int face_idx, const ParFiniteElementSpace& fes,
             bool flip_normal_for_fluid,
-            const std::vector<HYPRE_BigInt>& submesh_to_parent_gtdof,
+            const std::unordered_map<int, int>& to_parent,
             std::vector<int>& out_dofs_per_quad_scalar,
             std::vector<real_t>& out_normals,
             std::vector<real_t>& out_jw,
-            HYPRE_BigInt* out_min_gtdof /*nullable*/)
+            std::vector<HYPRE_BigInt>* out_gtdofs /*nullable*/)
         -> void
     {
         auto* ftr = sm.GetFaceElementTransformations(face_idx);
@@ -512,10 +587,7 @@ void FluidSolidInterface<Dim>::Setup(
 
         // Face DOFs + IR data (same code path as local face handling).
         Array<int> face_dofs;
-        // Callers must pass fluid_fes or solid_fes (scalar form) as a
-        // closure — we recover the right FES from nodes_gf's space.
-        const ParFiniteElementSpace* fes_ptr = nodes_gf.ParFESpace();
-        const_cast<ParFiniteElementSpace*>(fes_ptr)->GetFaceDofs(face_idx, face_dofs);
+        fes.GetFaceDofs(face_idx, face_dofs);
 
         const Geometry::Type fgeom = ftr->GetGeometryType();
         const IntegrationRule& ir = gll_rules.Get(fgeom, 2 * order - 1);
@@ -555,8 +627,6 @@ void FluidSolidInterface<Dim>::Setup(
         out_normals.reserve(out_normals.size() + nq * Dim);
         out_jw.reserve(out_jw.size() + nq);
 
-        const real_t* np_data = nodes_gf.HostRead();
-        (void)np_data;  // no longer needed for pairing, only for position queries
         // Enumerate quads in LEX order, attach each to its submesh scalar
         // DOF, parent scalar DOF, jw and unit normal. Sort by
         // parent_scalar_dof (global TDOF) so the fluid-owner and solid-
@@ -574,10 +644,7 @@ void FluidSolidInterface<Dim>::Setup(
         for (int lex_idx = 0; lex_idx < nq; ++lex_idx) {
             const int mfem_face_local = lex_perm[lex_idx];
             const int dof_idx         = face_dofs[mfem_face_local];
-            MFEM_VERIFY(dof_idx >= 0 &&
-                        dof_idx < (int)submesh_to_parent_gtdof.size(),
-                        "face scalar dof out of submesh range");
-            const HYPRE_BigInt gt = submesh_to_parent_gtdof[dof_idx];
+            const HYPRE_BigInt gt     = global_tdof(to_parent, dof_idx);
             QEntry e;
             e.gtdof       = gt;
             e.submesh_dof = dof_idx;
@@ -589,10 +656,13 @@ void FluidSolidInterface<Dim>::Setup(
                   [](const QEntry& a, const QEntry& b) {
                       return a.gtdof < b.gtdof;
                   });
-        if (out_min_gtdof) {
-            *out_min_gtdof = entries.empty()
-                ? std::numeric_limits<HYPRE_BigInt>::max()
-                : entries.front().gtdof;
+        if (out_gtdofs) {
+            // All of them, ascending -- the face's identity. The minimum alone
+            // is shared by any two faces meeting at the node that carries it,
+            // which on a seam is most adjacent pairs.
+            out_gtdofs->clear();
+            out_gtdofs->reserve(entries.size());
+            for (const auto& e : entries) { out_gtdofs->push_back(e.gtdof); }
         }
         for (const auto& e : entries) {
             out_dofs_per_quad_scalar.push_back(e.submesh_dof);
@@ -601,24 +671,19 @@ void FluidSolidInterface<Dim>::Setup(
         }
     };
 
-    // Identity-projection coord GF for solid_sub (analogous to fluid_nodes).
-    ParFiniteElementSpace solid_vec_fes(&solid_sub, solid_fes.FEColl(), Dim,
-                                        mfem::Ordering::byNODES);
-    ParGridFunction solid_nodes(&solid_vec_fes);
-    solid_nodes.ProjectCoefficient(id_coef);
-    const int solid_nscalar = solid_fes.GetNDofs();
+    // The parent-DOF routing is exact by construction;
+    // coupling_probe_interface checks face areas and the u·n / φ̈ integrals.
 
-    // (The one-shot physical-position sanity check that used to live
-    // here has been retired — the parent-DOF routing is exact by
-    // construction via SubMeshUtils::BuildVdofToVdofMap. If future bugs
-    // reintroduce cross-side mismatches, coupling_probe_interface exposes
-    // the face-area and u·n / φ̈ integration checks that reveal them.)
+    num_remote_fluid_owned_quad_ = 0;
+    num_remote_solid_owned_quad_ = 0;
+    std::vector<RemoteFaceRecord> remote_fluid_owned;  // we own the fluid side
+    std::vector<RemoteFaceRecord> remote_solid_owned;  // we own the solid side
 
     // PASS: re-walk fluid_sub bdrs to pick up the remote-fluid-owned faces
     // that were skipped in the local-face loop (no matching solid bdr on
     // this rank == MPI-spanning).
     for (int be = 0; be < fluid_sub.GetNBE(); ++be) {
-        if (fluid_sub.GetBdrAttribute(be) != interface_attr_) continue;
+        if (!interface_attrs_.count(fluid_sub.GetBdrAttribute(be))) continue;
         const int face_idx = fluid_sub.GetBdrElementFaceIndex(be);
         const int pf = fluid_pf[face_idx];
         if (solid_by_parent_face.count(pf)) continue;   // handled as local
@@ -630,14 +695,10 @@ void FluidSolidInterface<Dim>::Setup(
             // (fluid on one side, solid on other) but the parent's
             // GetFaceInformation claims it has no second element.
             //
-            // The most common cause in practice is a mesh built by Cubit
-            // with `subtract … keep_tool` WITHOUT an explicit
-            // `merge vertex all; merge curve all` BEFORE the surface
-            // merge: the subtract leaves duplicate vertices/curves along
-            // the fluid-solid interface, so fluid and solid elements are
-            // geometrically adjacent but topologically disconnected.
-            // See examples/fun/semsws_coupled_2d/generate_jou.py for
-            // the correct merge sequence.
+            // Typically a Cubit mesh made with `subtract … keep_tool` and
+            // no `merge vertex all; merge curve all` before the surface
+            // merge: duplicate vertices along the interface leave the two
+            // sides geometrically adjacent but topologically disconnected.
             MFEM_ABORT(
                 "FluidSolidInterface::Setup: parent face " << pf << " is "
                 "tagged as fluid-solid interface by ParSubMesh but is "
@@ -649,39 +710,29 @@ void FluidSolidInterface<Dim>::Setup(
         }
         std::vector<int>    rec_dofs;
         std::vector<real_t> rec_normals, rec_jw;
-        HYPRE_BigInt        rec_min_gtdof = 0;
-        build_face_cache(fluid_sub, face_idx, fluid_nodes, fluid_nscalar,
+        std::vector<HYPRE_BigInt> rec_gtdofs;
+        build_face_cache(fluid_sub, face_idx, fluid_fes,
                          /*flip_normal_for_fluid=*/false,
-                         fluid_submesh_to_parent_gtdof,
-                         rec_dofs, rec_normals, rec_jw, &rec_min_gtdof);
+                         fluid_to_parent,
+                         rec_dofs, rec_normals, rec_jw, &rec_gtdofs);
         RemoteFaceRecord rec;
         rec.peer_rank     = it->second;
         rec.parent_face   = pf;
-        rec.canonical_key = rec_min_gtdof;
-        const int N = (int)rec_dofs.size();
-        rec.my_dofs.SetSize(N);
-        rec.normals.SetSize(N * Dim);
-        rec.jacobianw.SetSize(N);
-        for (int i = 0; i < N; ++i) {
-            rec.my_dofs[i]   = rec_dofs[i];
-            rec.jacobianw[i] = rec_jw[i];
-            for (int d = 0; d < Dim; ++d) {
-                rec.normals[i * Dim + d] = rec_normals[i * Dim + d];
-            }
-        }
-        rec.normals.UseDevice(true);
-        rec.jacobianw.UseDevice(true);
-        num_remote_fluid_owned_quad_ += N;
-        remote_fluid_owned_.push_back(std::move(rec));
+        rec.canonical_key = std::move(rec_gtdofs);
+        rec.my_dofs       = std::move(rec_dofs);
+        rec.normals       = std::move(rec_normals);
+        rec.jacobianw     = std::move(rec_jw);
+        num_remote_fluid_owned_quad_ += (int)rec.my_dofs.size();
+        remote_fluid_owned.push_back(std::move(rec));
     }
 
     // PASS: solid_sub bdrs, remote-solid-owned only.
     // Build a quick "parent face -> fluid bdr" map so we can distinguish
     // local faces (handled in the fluid walk) from remote-solid-owned.
     std::map<int, int> fluid_by_parent_face =
-        BuildParentFaceToBdrMap(fluid_sub, interface_attr_);
+        BuildParentFaceToBdrMap(fluid_sub, interface_attrs_);
     for (int be = 0; be < solid_sub.GetNBE(); ++be) {
-        if (solid_sub.GetBdrAttribute(be) != interface_attr_) continue;
+        if (!interface_attrs_.count(solid_sub.GetBdrAttribute(be))) continue;
         const int face_idx = solid_sub.GetBdrElementFaceIndex(be);
         const Array<int>& solid_pf = GetParentBdrEntityIDMap(solid_sub);
         const int pf = solid_pf[face_idx];
@@ -700,30 +751,20 @@ void FluidSolidInterface<Dim>::Setup(
         }
         std::vector<int>    rec_dofs;
         std::vector<real_t> rec_normals, rec_jw;
-        HYPRE_BigInt        rec_min_gtdof = 0;
-        build_face_cache(solid_sub, face_idx, solid_nodes, solid_nscalar,
+        std::vector<HYPRE_BigInt> rec_gtdofs;
+        build_face_cache(solid_sub, face_idx, solid_fes,
                          /*flip_normal_for_fluid=*/true,
-                         solid_submesh_to_parent_gtdof,
-                         rec_dofs, rec_normals, rec_jw, &rec_min_gtdof);
+                         solid_to_parent,
+                         rec_dofs, rec_normals, rec_jw, &rec_gtdofs);
         RemoteFaceRecord rec;
         rec.peer_rank     = it->second;
         rec.parent_face   = pf;
-        rec.canonical_key = rec_min_gtdof;
-        const int N = (int)rec_dofs.size();
-        rec.my_dofs.SetSize(N);
-        rec.normals.SetSize(N * Dim);
-        rec.jacobianw.SetSize(N);
-        for (int i = 0; i < N; ++i) {
-            rec.my_dofs[i]   = rec_dofs[i];
-            rec.jacobianw[i] = rec_jw[i];
-            for (int d = 0; d < Dim; ++d) {
-                rec.normals[i * Dim + d] = rec_normals[i * Dim + d];
-            }
-        }
-        rec.normals.UseDevice(true);
-        rec.jacobianw.UseDevice(true);
-        num_remote_solid_owned_quad_ += N;
-        remote_solid_owned_.push_back(std::move(rec));
+        rec.canonical_key = std::move(rec_gtdofs);
+        rec.my_dofs       = std::move(rec_dofs);
+        rec.normals       = std::move(rec_normals);
+        rec.jacobianw     = std::move(rec_jw);
+        num_remote_solid_owned_quad_ += (int)rec.my_dofs.size();
+        remote_solid_owned.push_back(std::move(rec));
     }
 
     // Build the per-peer exchange schedule. Records are sorted by peer
@@ -735,31 +776,81 @@ void FluidSolidInterface<Dim>::Setup(
             std::map<int, int>& counts) {
         // Sort primarily by peer_rank so each peer's records are contiguous
         // (the MPI exchange is per-peer and uses displs into a packed buffer),
-        // and SECONDARILY by canonical_key (the face's minimum global scalar
-        // TDOF number) so that the sender side and the receiver side produce
-        // the SAME ordering for the faces they exchange. canonical_key is
-        // globally unique and stable across ranks, so both ranks sort to the
-        // identical order without any extra communication. Without this
-        // secondary key, std::sort is free to reorder tied records, which
-        // at np≥4 (where one rank has multiple faces going to the same peer)
-        // scrambles the quadrature-point pairing across ranks — u·n sent
-        // from face F_a lands on the receiver's fluid DOFs for face F_c.
+        // and SECONDARILY by canonical_key (the face's global scalar TDOF
+        // numbers, ascending) so that the sender side and the receiver side
+        // produce the SAME ordering for the faces they exchange, without any
+        // extra communication. Without a secondary key, std::sort is free to
+        // reorder tied records, which at np>=4 (where one rank has several
+        // faces going to the same peer) scrambles the quadrature-point pairing
+        // across ranks -- u.n sent from face F_a lands on the receiver's fluid
+        // DOFs for face F_c.
+        //
+        // The key has to identify the face, and the minimum TDOF alone does
+        // not: two faces sharing the node that carries it get the same number,
+        // which on a seam is most adjacent pairs, and the tie is then broken
+        // by whatever std::sort does with an input order the two ranks do not
+        // share. Two distinct faces cannot have the same DOF set, so the whole
+        // ascending list is an identity, and comparing lists lexicographically
+        // is the same total order on both sides.
         std::sort(list.begin(), list.end(),
                   [](const RemoteFaceRecord& a, const RemoteFaceRecord& b) {
                       if (a.peer_rank != b.peer_rank) return a.peer_rank < b.peer_rank;
                       return a.canonical_key < b.canonical_key;
                   });
-        int offset = 0;
-        for (auto& r : list) {
-            r.buf_offset = offset;
-            counts[r.peer_rank] += r.my_dofs.Size();
-            offset += r.my_dofs.Size();
+        // The order the two sides agree on is only an order if the key is one.
+        // Enforced rather than asserted in a comment: a tie here is a pairing
+        // that the sender and the receiver resolve differently, and what comes
+        // out of that is a wavefield, not an error.
+        for (std::size_t i = 1; i < list.size(); ++i) {
+            MFEM_VERIFY(list[i - 1].peer_rank != list[i].peer_rank ||
+                        list[i - 1].canonical_key != list[i].canonical_key,
+                "FluidSolidInterface: two interface faces to peer "
+                << list[i].peer_rank << " have the same identity, so the "
+                   "sender and the receiver cannot be ordering them the same "
+                   "way. The key is the face's global TDOFs and two faces "
+                   "cannot share a DOF set, so this is a bug in how it is "
+                   "built, not in the mesh.");
+        }
+        for (const auto& r : list) {
+            counts[r.peer_rank] += (int)r.my_dofs.size();
         }
     };
     std::map<int, int> fluid_owned_per_peer;
     std::map<int, int> solid_owned_per_peer;
-    assign_peer_offsets_and_counts(remote_fluid_owned_, fluid_owned_per_peer);
-    assign_peer_offsets_and_counts(remote_solid_owned_, solid_owned_per_peer);
+    assign_peer_offsets_and_counts(remote_fluid_owned, fluid_owned_per_peer);
+    assign_peer_offsets_and_counts(remote_solid_owned, solid_owned_per_peer);
+
+    // Lay the sorted records end to end, so that a quad's position in these
+    // arrays is its position in the exchange buffer.
+    remote_fluid_dofs_.SetSize(num_remote_fluid_owned_quad_);
+    remote_fluid_jw_.SetSize(num_remote_fluid_owned_quad_);
+    {
+        int i = 0;
+        for (const auto& r : remote_fluid_owned) {
+            for (std::size_t q = 0; q < r.my_dofs.size(); ++q, ++i) {
+                remote_fluid_dofs_[i] = r.my_dofs[q];
+                remote_fluid_jw_[i]   = r.jacobianw[q];
+            }
+        }
+    }
+    remote_solid_dofs_.SetSize(num_remote_solid_owned_quad_);
+    remote_solid_normals_.SetSize(num_remote_solid_owned_quad_ * Dim);
+    remote_solid_jw_.SetSize(num_remote_solid_owned_quad_);
+    {
+        int i = 0;
+        for (const auto& r : remote_solid_owned) {
+            for (std::size_t q = 0; q < r.my_dofs.size(); ++q, ++i) {
+                remote_solid_dofs_[i] = r.my_dofs[q];
+                remote_solid_jw_[i]   = r.jacobianw[q];
+                for (int d = 0; d < Dim; ++d) {
+                    remote_solid_normals_[i * Dim + d] = r.normals[q * Dim + d];
+                }
+            }
+        }
+    }
+    remote_fluid_jw_.UseDevice(true);
+    remote_solid_normals_.UseDevice(true);
+    remote_solid_jw_.UseDevice(true);
 
     std::set<int> all_peers;
     for (auto& kv : fluid_owned_per_peer) all_peers.insert(kv.first);
@@ -785,6 +876,9 @@ void FluidSolidInterface<Dim>::Setup(
     solid_owned_buf_.SetSize(std::max(s_displ, 1));
     fluid_owned_buf_.UseDevice(true);
     solid_owned_buf_.UseDevice(true);
+    reqs_.assign(2 * npeers, MPI_REQUEST_NULL);
+    nreqs_       = 0;
+    pending_tag_ = 0;
 
     normals_.SetSize(num_local_quad_ * Dim);
     jacobian_w_.SetSize(num_local_quad_);
@@ -815,6 +909,11 @@ void FluidSolidInterface<Dim>::Setup(
     (void)jacobian_w_.Read();
     (void)fluid_dofs_.Read();
     (void)solid_dofs_.Read();
+    (void)remote_fluid_dofs_.Read();
+    (void)remote_fluid_jw_.Read();
+    (void)remote_solid_dofs_.Read();
+    (void)remote_solid_normals_.Read();
+    (void)remote_solid_jw_.Read();
 }
 
 // ---------------------------------------------------------------------------
@@ -872,20 +971,106 @@ namespace {
 constexpr int kTagUn     = 0xFC01;   // solid → fluid exchange
 constexpr int kTagPhiTt  = 0xFC02;   // fluid → solid exchange
 
-inline MPI_Datatype MPIRealT()
-{
-    return (sizeof(real_t) == 4) ? MPI_FLOAT : MPI_DOUBLE;
-}
-
 }  // namespace
 
 template<int Dim>
-void FluidSolidInterface<Dim>::ApplySolidToFluidRHS(
+void FluidSolidInterface<Dim>::SetUnitScale(real_t s)
+{
+    jacobian_w_      *= s;
+    remote_fluid_jw_ *= s;
+    remote_solid_jw_ *= s;
+}
+
+template<int Dim>
+void FluidSolidInterface<Dim>::PostExchange(
+    const Vector& send, const std::vector<int>& send_counts,
+    const std::vector<int>& send_displs,
+    Vector& recv, const std::vector<int>& recv_counts,
+    const std::vector<int>& recv_displs, int tag)
+{
+    MFEM_VERIFY(pending_tag_ == 0,
+                "FluidSolidInterface: an exchange was begun before the "
+                "previous one was finished");
+    pending_tag_ = tag;
+    nreqs_ = 0;
+    if (peer_ranks_.empty()) { return; }
+
+    // With GPU-aware MPI the device pointers go to MPI as they are; otherwise
+    // the send is staged through host memory and the receive lands there, to
+    // be uploaded by the scatter's Read(). Every entry of the receive buffer
+    // belongs to one peer's slice, so it is written whole: Write, not
+    // ReadWrite, and no copy of what is about to be overwritten.
+    MPI_Comm comm = parent_->GetComm();
+    const bool gpu_aware = mfem::Device::GetGPUAwareMPI();
+    const real_t* sbuf = gpu_aware ? send.Read() : send.HostRead();
+    real_t*       rbuf = gpu_aware ? recv.Write() : recv.HostWrite();
+    const int npeers = (int)peer_ranks_.size();
+    // Receives first, so a message that arrives early has somewhere to go.
+    for (int k = 0; k < npeers; ++k) {
+        if (recv_counts[k] > 0) {
+            MPI_Irecv(rbuf + recv_displs[k], recv_counts[k], MFEM_MPI_REAL_T,
+                      peer_ranks_[k], tag, comm, &reqs_[nreqs_++]);
+        }
+    }
+    for (int k = 0; k < npeers; ++k) {
+        if (send_counts[k] > 0) {
+            MPI_Isend(sbuf + send_displs[k], send_counts[k], MFEM_MPI_REAL_T,
+                      peer_ranks_[k], tag, comm, &reqs_[nreqs_++]);
+        }
+    }
+}
+
+template<int Dim>
+void FluidSolidInterface<Dim>::WaitExchange(int tag)
+{
+    MFEM_VERIFY(pending_tag_ == tag,
+                "FluidSolidInterface: an exchange was finished that was not "
+                "begun");
+    if (nreqs_ > 0) {
+        MPI_Waitall(nreqs_, reqs_.data(), MPI_STATUSES_IGNORE);
+    }
+    nreqs_       = 0;
+    pending_tag_ = 0;
+}
+
+template<int Dim>
+void FluidSolidInterface<Dim>::BeginSolidToFluid(const ParGridFunction& u_s)
+{
+    // Pack u·n on the faces whose fluid side is remote, in one forall over
+    // all of them: entry i of the flat arrays is entry i of the buffer.
+    // byNODES VDOF layout lets us compute vdof = scalar_dof + d*nscalar
+    // without a DofToVDof call.
+    if (num_remote_solid_owned_quad_ > 0) {
+        const int     N       = num_remote_solid_owned_quad_;
+        constexpr int D       = Dim;
+        const int     nscalar = solid_fes_->GetNDofs();
+        const auto    u_dev   = u_s.Read();
+        const auto    sdofs   = remote_solid_dofs_.Read();
+        const auto    nrms    = remote_solid_normals_.Read();
+        auto          sbuf    = solid_owned_buf_.Write();
+        mfem::forall(N, [=] MFEM_HOST_DEVICE (int i) {
+            const int scalar_dof = sdofs[i];
+            real_t un = 0.0;
+            for (int d = 0; d < D; ++d) {
+                un += u_dev[scalar_dof + d * nscalar] * nrms[i * D + d];
+            }
+            sbuf[i] = un;
+        });
+        // The pack has to retire before MPI reads the buffer. No-op on CPU.
+        MFEM_DEVICE_SYNC;
+    }
+    PostExchange(solid_owned_buf_, peer_solid_owned_counts_,
+                 peer_solid_owned_displs_, fluid_owned_buf_,
+                 peer_fluid_owned_counts_, peer_fluid_owned_displs_, kTagUn);
+}
+
+template<int Dim>
+void FluidSolidInterface<Dim>::FinishSolidToFluid(
     const ParGridFunction& u_s, Vector& fluid_rhs)
 {
     // -----------------------------------------------------------------
     // Local contributions: gather u·n on device and scatter into the
-    // fluid RHS at cached fluid DOFs.
+    // fluid RHS at cached fluid DOFs, while the messages are in flight.
     //
     // Adjacent interface faces share GLL nodes at face-face edges/corners,
     // so two different quadrature indices may write to the same fluid DOF.
@@ -911,111 +1096,55 @@ void FluidSolidInterface<Dim>::ApplySolidToFluidRHS(
         });
     }
 
-    // -----------------------------------------------------------------
-    // Remote contributions: pack u·n for our solid-owned
-    // faces, swap with each peer (fluid-owner on the other side), add
-    // received u·n to the local fluid RHS at our fluid-owned face DOFs.
-    //
-    // Buffers are UseDevice(true); when GPU-aware MPI is active we pass
-    // device pointers directly to MPI, otherwise we fall back to host
-    // staging via HostRead/HostReadWrite (branch at the MPI call site).
-    // -----------------------------------------------------------------
-    const bool have_remote =
-        !remote_solid_owned_.empty() || !remote_fluid_owned_.empty();
-    if (!have_remote) return;
+    WaitExchange(kTagUn);
 
-    MPI_Comm comm = parent_ ? parent_->GetComm() : MPI_COMM_WORLD;
-
-    // Pack solid-owned u·n into solid_owned_buf_ on device. One forall
-    // per remote face (typical rank has O(1) remote faces so the launch
-    // overhead is negligible). byNODES VDOF layout lets us compute
-    // vdof = scalar_dof + d*nscalar without a DofToVDof call.
-    constexpr int D = Dim;
-    const int solid_nscalar = solid_fes_->GetNDofs();
-    {
-        auto       sbuf_dev = solid_owned_buf_.ReadWrite();
-        const auto u_dev    = u_s.Read();
-        for (const auto& rec : remote_solid_owned_) {
-            const int   N       = rec.my_dofs.Size();
-            const int   offset  = rec.buf_offset;
-            const auto  sdofs   = rec.my_dofs.Read();
-            const auto  nrms    = rec.normals.Read();
-            const int   nscalar = solid_nscalar;
-            mfem::forall(N, [=] MFEM_HOST_DEVICE (int i) {
-                const int scalar_dof = sdofs[i];
-                real_t un = 0.0;
-                for (int d = 0; d < D; ++d) {
-                    const int vdof = scalar_dof + d * nscalar;
-                    un += u_dev[vdof] * nrms[i * D + d];
-                }
-                sbuf_dev[offset + i] = un;
-            });
-        }
-    }
-    // Ensure pack kernels retire before MPI reads the buffer pointer.
-    // No-op on CPU builds.
-    MFEM_DEVICE_SYNC;
-
-    // Non-blocking send/recv per peer. With GPU-aware MPI we hand MPI
-    // device pointers directly (zero-copy); otherwise we stage through
-    // host memory. HostRead/HostReadWrite triggers a device→host copy
-    // only when the Vector is dirty on device, and the post-Waitall
-    // scatter forall's Read() will lazily re-upload received data.
-    const bool gpu_aware = mfem::Device::GetGPUAwareMPI();
-    const real_t* sbuf = gpu_aware ? solid_owned_buf_.Read()
-                                   : solid_owned_buf_.HostRead();
-    real_t*       rbuf = gpu_aware ? fluid_owned_buf_.ReadWrite()
-                                   : fluid_owned_buf_.HostReadWrite();
-    std::vector<MPI_Request> reqs;
-    reqs.reserve(peer_ranks_.size() * 2);
-    const int npeers = (int)peer_ranks_.size();
-    for (int k = 0; k < npeers; ++k) {
-        const int p  = peer_ranks_[k];
-        const int sc = peer_solid_owned_counts_[k];
-        const int rc = peer_fluid_owned_counts_[k];
-        if (sc > 0) {
-            MPI_Request req;
-            MPI_Isend(sbuf + peer_solid_owned_displs_[k], sc, MPIRealT(),
-                      p, kTagUn, comm, &req);
-            reqs.push_back(req);
-        }
-        if (rc > 0) {
-            MPI_Request req;
-            MPI_Irecv(rbuf + peer_fluid_owned_displs_[k], rc, MPIRealT(),
-                      p, kTagUn, comm, &req);
-            reqs.push_back(req);
-        }
-    }
-    if (!reqs.empty()) {
-        MPI_Waitall((int)reqs.size(), reqs.data(), MPI_STATUSES_IGNORE);
-    }
-
-    // Scatter received u·n into the fluid RHS at our fluid-owned face
-    // DOFs on device. Uses AtomicAdd for the same edge/corner-sharing
-    // reason as the local scatter above (two remote faces meeting at an
-    // element edge can both touch the same fluid DOF).
-    {
-        const auto rbuf_dev = fluid_owned_buf_.Read();
-        auto       r_dev    = fluid_rhs.ReadWrite();
-        for (const auto& rec : remote_fluid_owned_) {
-            const int   N      = rec.my_dofs.Size();
-            const int   offset = rec.buf_offset;
-            const auto  fdofs  = rec.my_dofs.Read();
-            const auto  jws    = rec.jacobianw.Read();
-            mfem::forall(N, [=] MFEM_HOST_DEVICE (int i) {
-                AtomicAdd(r_dev[fdofs[i]],
-                                jws[i] * rbuf_dev[offset + i]);
-            });
-        }
+    // Scatter the received u·n into the fluid RHS at our fluid-owned face
+    // DOFs, AtomicAdd for the same edge/corner-sharing reason as above.
+    if (num_remote_fluid_owned_quad_ > 0) {
+        const int  N     = num_remote_fluid_owned_quad_;
+        const auto rbuf  = fluid_owned_buf_.Read();
+        const auto fdofs = remote_fluid_dofs_.Read();
+        const auto jws   = remote_fluid_jw_.Read();
+        auto       r_dev = fluid_rhs.ReadWrite();
+        mfem::forall(N, [=] MFEM_HOST_DEVICE (int i) {
+            AtomicAdd(r_dev[fdofs[i]], jws[i] * rbuf[i]);
+        });
     }
 }
 
 template<int Dim>
-void FluidSolidInterface<Dim>::ApplyFluidToSolidRHS(
+void FluidSolidInterface<Dim>::ApplySolidToFluidRHS(
+    const ParGridFunction& u_s, Vector& fluid_rhs)
+{
+    BeginSolidToFluid(u_s);
+    FinishSolidToFluid(u_s, fluid_rhs);
+}
+
+template<int Dim>
+void FluidSolidInterface<Dim>::BeginFluidToSolid(const ParGridFunction& phi_tt)
+{
+    // Pack φ_tt from our fluid-owned face DOFs, one forall as above.
+    if (num_remote_fluid_owned_quad_ > 0) {
+        const int  N     = num_remote_fluid_owned_quad_;
+        const auto p_dev = phi_tt.Read();
+        const auto fdofs = remote_fluid_dofs_.Read();
+        auto       sbuf  = fluid_owned_buf_.Write();
+        mfem::forall(N, [=] MFEM_HOST_DEVICE (int i) {
+            sbuf[i] = p_dev[fdofs[i]];
+        });
+        MFEM_DEVICE_SYNC;
+    }
+    PostExchange(fluid_owned_buf_, peer_fluid_owned_counts_,
+                 peer_fluid_owned_displs_, solid_owned_buf_,
+                 peer_solid_owned_counts_, peer_solid_owned_displs_, kTagPhiTt);
+}
+
+template<int Dim>
+void FluidSolidInterface<Dim>::FinishFluidToSolid(
     const ParGridFunction& phi_tt, Vector& solid_rhs)
 {
-    // Local contributions on device. Uses AtomicAdd for the same
-    // edge/corner-sharing reason as ApplySolidToFluidRHS.
+    // Local contributions on device while the messages are in flight.
+    // AtomicAdd for the same edge/corner-sharing reason as the fluid side.
     if (num_local_quad_ > 0) {
         const int   N     = num_local_quad_;
         constexpr int D   = Dim;
@@ -1034,86 +1163,37 @@ void FluidSolidInterface<Dim>::ApplyFluidToSolidRHS(
         });
     }
 
-    // Remote: pack φ_tt on OUR fluid-owned faces, exchange with peers
-    // that own the solid on the other side, scatter received φ_tt into
-    // the solid RHS on our solid-owned faces.
-    const bool have_remote =
-        !remote_fluid_owned_.empty() || !remote_solid_owned_.empty();
-    if (!have_remote) return;
+    WaitExchange(kTagPhiTt);
 
-    MPI_Comm comm = parent_ ? parent_->GetComm() : MPI_COMM_WORLD;
-    constexpr int D = Dim;
+    // Scatter the received φ_tt into the solid RHS at our solid-owned face
+    // DOFs, expanded to vector VDOFs per component (byNODES: vdof =
+    // scalar_dof + d * nscalar).
+    if (num_remote_solid_owned_quad_ > 0) {
+        const int     N       = num_remote_solid_owned_quad_;
+        constexpr int D       = Dim;
+        const int     nscalar = solid_fes_->GetNDofs();
+        const auto    rbuf    = solid_owned_buf_.Read();
+        const auto    sdofs   = remote_solid_dofs_.Read();
+        const auto    nrms    = remote_solid_normals_.Read();
+        const auto    jws     = remote_solid_jw_.Read();
+        auto          r_dev   = solid_rhs.ReadWrite();
+        mfem::forall(N, [=] MFEM_HOST_DEVICE (int i) {
+            const real_t phi_tt_i   = rbuf[i];
+            const int    scalar_dof = sdofs[i];
+            for (int d = 0; d < D; ++d) {
+                AtomicAdd(r_dev[scalar_dof + d * nscalar],
+                          -jws[i] * phi_tt_i * nrms[i * D + d]);
+            }
+        });
+    }
+}
 
-    // Pack φ_tt from our fluid-owned face DOFs on device.
-    {
-        auto       sbuf_dev = fluid_owned_buf_.ReadWrite();
-        const auto p_dev    = phi_tt.Read();
-        for (const auto& rec : remote_fluid_owned_) {
-            const int   N      = rec.my_dofs.Size();
-            const int   offset = rec.buf_offset;
-            const auto  fdofs  = rec.my_dofs.Read();
-            mfem::forall(N, [=] MFEM_HOST_DEVICE (int i) {
-                sbuf_dev[offset + i] = p_dev[fdofs[i]];
-            });
-        }
-    }
-    // Ensure pack kernels retire before MPI reads the buffer pointer.
-    MFEM_DEVICE_SYNC;
-
-    // GPU-aware MPI: zero-copy device pointers. Otherwise stage via host.
-    const bool gpu_aware = mfem::Device::GetGPUAwareMPI();
-    const real_t* sbuf = gpu_aware ? fluid_owned_buf_.Read()
-                                   : fluid_owned_buf_.HostRead();
-    real_t*       rbuf = gpu_aware ? solid_owned_buf_.ReadWrite()
-                                   : solid_owned_buf_.HostReadWrite();
-    std::vector<MPI_Request> reqs;
-    reqs.reserve(peer_ranks_.size() * 2);
-    const int npeers = (int)peer_ranks_.size();
-    for (int k = 0; k < npeers; ++k) {
-        const int p  = peer_ranks_[k];
-        const int sc = peer_fluid_owned_counts_[k];
-        const int rc = peer_solid_owned_counts_[k];
-        if (sc > 0) {
-            MPI_Request req;
-            MPI_Isend(sbuf + peer_fluid_owned_displs_[k], sc, MPIRealT(),
-                      p, kTagPhiTt, comm, &req);
-            reqs.push_back(req);
-        }
-        if (rc > 0) {
-            MPI_Request req;
-            MPI_Irecv(rbuf + peer_solid_owned_displs_[k], rc, MPIRealT(),
-                      p, kTagPhiTt, comm, &req);
-            reqs.push_back(req);
-        }
-    }
-    if (!reqs.empty()) {
-        MPI_Waitall((int)reqs.size(), reqs.data(), MPI_STATUSES_IGNORE);
-    }
-
-    // Scatter received φ_tt into the solid RHS at our solid-owned
-    // face DOFs (expanded to vector VDOFs per component) on device.
-    // byNODES VDOF layout: vdof = scalar_dof + d * nscalar_solid.
-    {
-        const int  nscalar = solid_fes_->GetNDofs();
-        const auto rbuf_dev = solid_owned_buf_.Read();
-        auto       r_dev    = solid_rhs.ReadWrite();
-        for (const auto& rec : remote_solid_owned_) {
-            const int   N      = rec.my_dofs.Size();
-            const int   offset = rec.buf_offset;
-            const auto  sdofs  = rec.my_dofs.Read();
-            const auto  nrms   = rec.normals.Read();
-            const auto  jws    = rec.jacobianw.Read();
-            mfem::forall(N, [=] MFEM_HOST_DEVICE (int i) {
-                const real_t phi_tt_i  = rbuf_dev[offset + i];
-                const int    scalar_dof = sdofs[i];
-                for (int d = 0; d < D; ++d) {
-                    const int vdof = scalar_dof + d * nscalar;
-                    AtomicAdd(r_dev[vdof],
-                                    -jws[i] * phi_tt_i * nrms[i * D + d]);
-                }
-            });
-        }
-    }
+template<int Dim>
+void FluidSolidInterface<Dim>::ApplyFluidToSolidRHS(
+    const ParGridFunction& phi_tt, Vector& solid_rhs)
+{
+    BeginFluidToSolid(phi_tt);
+    FinishFluidToSolid(phi_tt, solid_rhs);
 }
 
 // ---------------------------------------------------------------------------

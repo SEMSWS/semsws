@@ -1,0 +1,20 @@
+name: regional chunk
+simulation:
+  order: 4
+mesh:
+  type: cubed_sphere
+  model: prem
+  ellipticity: false
+  file: chunk.mesh
+  max_freq: 0.1
+  ppw: 5.0
+  cubed_sphere:
+    domain: chunk
+    latitude: 38.0
+    longitude: 141.0
+    azimuth: 0.0
+    width_along: 20.0
+    width_across: 20.0
+    depth: 400000.0
+    n_along: 64
+    geometry_order: 2

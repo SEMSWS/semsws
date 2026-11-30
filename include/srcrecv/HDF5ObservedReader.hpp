@@ -1,20 +1,17 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file HDF5ObservedReader.hpp
  * @brief Canonical HDF5 observed-data reader (rank-aware, no bulk broadcast).
  *
- * Schema (format_version 2.0; see include/srcrecv/HDF5IOSchema.hpp):
- *   root attrs: format_version, dt, t0, n_samples, space_dim, ...
- *   /shots/<NNNN>/receivers/<name>/
- *       attrs: position [space_dim]
- *       datasets (at least one required for observed input):
- *           velocity      [space_dim, n_samples]   optional
- *           displacement  [space_dim, n_samples]   optional
- *           acceleration  [space_dim, n_samples]   optional
- *           pressure      [n_samples]              optional
- *           weight_<ch>   same shape as channel    optional
+ * Reads an observation file (format 4.0, include/config/ObservationSchema.hpp):
+ *   root attrs: format_version, dt, t0, n_samples, space_dim, coords
+ *   /receivers: name, channel, position (placed), kind; /receivers/das the
+ *       gauges of the DAS channels
+ *   /shots/<id>/data/<key>: name, channel, row (into /receivers), data
+ *       (R, n) for PS and DAS keys, (R, space_dim, n) for VEL/DISP/ACC,
+ *       weight of the same shape (absent: 1 throughout), zne flag per row
  *
- * 1.x files are rejected; users must run the migration tool
- * `driver/tools/migrate_observed_v1_to_v2.py` to upgrade.
+ * A file that is not 4.x is refused.
  *
  * Usage (two-phase):
  *   1. ReadCatalog(path, space_dim, shot_id=0) on rank 0 to discover
@@ -30,6 +27,9 @@
 #include <string>
 #include <vector>
 #include "common/Types.hpp"
+#include "srcrecv/DasFibre.hpp"
+
+#include <memory>
 
 namespace SEM {
 
@@ -42,9 +42,15 @@ struct HDF5ChannelDescriptor {
 };
 
 struct HDF5ReceiverEntry {
+    /// From `@height_above_boundary`, when the bundle has it.
+    mfem::real_t height_above_boundary = 0.0;
+    bool         has_height_above_boundary = false;
     std::string name;                         // e.g. "R0001"
     Vector position;                          // size == space_dim
     std::vector<HDF5ChannelDescriptor> channels;
+    /// A DAS channel's gauge and operator, from the group's gauge attributes;
+    /// null for a station.
+    std::shared_ptr<const DasChannel> das;
 };
 
 struct HDF5ObservedCatalog {
@@ -84,6 +90,15 @@ public:
         std::vector<float> data;
         std::vector<float> weight;
         bool has_weight = false;
+        /// A zne channel whose weight differs between Z, N and E. `data` is
+        /// still the x/y/z component asked for, but `weight` is then the
+        /// weight of the Z, N or E row with that index -- it cannot be carried
+        /// to x/y/z on its own -- and `zne_frame` is the station's rows up,
+        /// north, east in x/y/z (row-major 3x3), which the misfit applies the
+        /// weights in. False when the three agree: the weight is then the same
+        /// on any axes and is returned as an ordinary x/y/z weight.
+        bool weight_in_zne = false;
+        double zne_frame[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     };
 
     /**

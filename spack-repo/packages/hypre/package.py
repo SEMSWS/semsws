@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shadow recipe that disables cuSOLVER in hypre when building with CUDA.
 
 cuSOLVER's ``cusolverDnDpotrfBatched`` is double-precision-only, so

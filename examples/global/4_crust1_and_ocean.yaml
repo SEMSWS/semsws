@@ -1,0 +1,106 @@
+name: Whole Earth with a laterally varying crust and the ocean as a load
+#
+# Two things that only make sense together with a real crust.
+#
+# CRUST1.0 replaces everything above the Moho with an 8-layer model that varies
+# laterally, and leaves the mantle below it to the 1D model. It changes what
+# the mesh has to resolve, not only what the run evaluates: PREM says 3.2 km/s
+# at the top of the crust and CRUST1.0 says 0.44 in a sediment basin, which is
+# seven times the element count. That is why the mesher is given the directory
+# too -- planning against the 1D model and then running with the 3D crust is
+# planning against a model that will not be used.
+#
+# The ocean is not meshed. A fluid region on top would need its own band, and a
+# 3 km band cannot absorb a 9.8 km trench; instead the water column is added to
+# the free surface's mass. That is exact for the long periods the load matters
+# at and costs one term in a diagonal matrix.
+#
+# CRUST1.0 is four files -- crust1.bnds, crust1.vp, crust1.vs, crust1.rho --
+# from igppweb.ucsd.edu/~gabi/crust1.html. Not shipped; fetch it once first:
+#
+#   ./scripts/fetch_crust1.sh          # from the repository root
+#
+#   sphere_mesh --config 4_crust1_and_ocean.mesh.yaml
+#   mpirun -np 4 semsws --config 4_crust1_and_ocean.yaml
+
+simulation:
+  dimension: 3
+  order: 4
+  # A 3D crust is thinner and slower than PREM's, so it wants a smaller step
+  # than the spherical examples. Take the number the mesher reports rather than
+  # this one, which is a placeholder for a resolution nobody has run yet.
+  dt: 0.02
+  steps: 60000
+  cfl_factor: 0.3
+  directory: ./crust1_ocean
+  log_interval: 10000
+  summary_file: summary.txt
+
+mesh:
+  type: cubed_sphere
+  file: 4_crust1_and_ocean.mesh
+  max_freq: 0.004
+  ppw: 5.0
+material:
+  type: coupled
+  fluid:
+    attributes: [2]
+    type: isotropic_acoustic
+    format: by_attribute_mixed
+    file: materials/prem_fluid.yaml
+  solid:
+    attributes: [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    type: isotropic_elastic
+    # One line per band, so which band is what is visible and any one of them
+    # can be replaced without touching the rest. See materials/prem_crust1_solid.yaml.
+    format: by_attribute_mixed
+    # Two of these bands say `mode: crust1` and the rest say `prem`, which is
+    # where "the crust is CRUST1.0" is now written. It used to be a modifier on
+    # the whole material that inferred which bands it applied to.
+    file: materials/prem_crust1_solid.yaml
+
+boundary:
+  ocean_load:
+    enabled: true
+    # "mesh" takes the depth from the mesh's own bathymetry, which cannot
+    # disagree with the surface the waves reflect off. "grid" reads a separate
+    # file; "constant" uses `thickness` everywhere.
+    source: mesh
+    # Zero takes the density from the 1D model's ocean, a fluid layer reaching
+    # the surface. PREM's ocean was removed, so this falls back to the built-in
+    # 1020 kg/m^3.
+    density: 0.0
+    # Water shallower than this is not water. A one-arc-minute grid cannot say
+    # whether a point fifty metres down is sea or land, and fifty metres is a
+    # twentieth of a percent of the mass of the element under it -- so without
+    # a threshold the coastline flickers and the mass matrix flickers with it.
+    min_depth: 50.0
+    # Which boundary is the free surface is not written here. The mesher chose
+    # the number and records it; the run reads it from the mesh's own
+    # `free_surface` set when that survives, and from the record when it does
+    # not -- which is the usual case, since the ocean sits on the solid side of
+    # a coupled run and a ParSubMesh inherits no attribute sets. State
+    # `surface_attribute` only for a mesh built somewhere else.
+
+sources:
+  list:
+  - type: moment_tensor
+    latitude: 37.52
+    longitude: 143.05
+    depth: 20000.0
+    moment_tensor: {Mrr: 1.73e22, Mtt: -2.81e21, Mpp: -1.45e22,
+                    Mrt: 2.12e22, Mrp: 4.55e22, Mtp: -6.57e21}
+    wavelet: {type: ricker, frequency: 0.002, delay: 600.0, amplitude: 1.0}
+
+receivers:
+  output:
+    formats: [ascii]
+    frame: zne
+    filename: seismograms
+  type: [DISP]
+  list:
+  - {name: MAJO, latitude: 36.55, longitude: 138.20, depth: 0.0}
+  - {name: INCN, latitude: 37.48, longitude: 126.62, depth: 0.0}
+
+device:
+  type: cpu

@@ -1,58 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file MaterialField.hpp
- * @brief Storage classes for material properties at GLL points
+ * @brief Storage for one material property at the GLL points
  *
- * Contains:
- * - MaterialField: Flattened storage for 2D scalar fields
- * - MaterialField3D: Flattened storage for 3D scalar fields
- *
- * Memory Layout: All data stored in contiguous MFEM Vectors
- * - 2D: Index(e, j, i) = e * (nglly * ngllx) + j * ngllx + i
- * - 3D: Index(e, k, j, i) = e * (ngllz * nglly * ngllx) + k * (nglly * ngllx) + j * ngllx + i
+ * Memory layout, contiguous in one MFEM Vector, x fastest:
+ * - 2D: e * (nglly * ngllx) + j * ngllx + i
+ * - 3D: e * (ngllz * nglly * ngllx) + k * (nglly * ngllx) + j * ngllx + i
  */
 
 #ifndef SEM_MATERIAL_FIELD_HPP
 #define SEM_MATERIAL_FIELD_HPP
 
+#include "material/MaterialFwd.hpp"
+
 #include <mfem.hpp>
+#include <array>
+#include <type_traits>
+#include <vector>
 
 namespace SEM {
 
-using namespace mfem;
-
-// =============================================================================
-// MaterialField (2D)
-// =============================================================================
-
 /**
- * @class MaterialField
- * @brief Flattened storage for a scalar material property at GLL points
- *
- * Provides efficient contiguous memory layout with convenient accessors.
- * Can be converted to/from DeviceTensor views via MFEM's Reshape().
+ * @class MaterialFieldT
+ * @brief A scalar property at the GLL points of every element
  */
-class MaterialField {
+template <int Dim>
+class MaterialFieldT {
 public:
-    /// Default constructor (empty field)
-    MaterialField() = default;
+    /// Empty field
+    MaterialFieldT() = default;
 
-    /// Construct with dimensions, allocates zero-initialized storage
-    MaterialField(int ne, int ngllx, int nglly);
+    /// @a ngll points in every direction, zero-initialized
+    MaterialFieldT(int ne, int ngll);
 
-    /// Copy constructor
-    MaterialField(const MaterialField& other);
-
-    /// Move constructor
-    MaterialField(MaterialField&& other) noexcept;
-
-    /// Copy assignment
-    MaterialField& operator=(const MaterialField& other);
-
-    /// Move assignment
-    MaterialField& operator=(MaterialField&& other) noexcept;
-
-    /// Destructor
-    ~MaterialField() = default;
+    /// One count per direction, (ne, ngllx, nglly[, ngllz]), zero-initialized
+    MaterialFieldT(int ne, const std::array<int, Dim>& ngll);
+    template <typename... N, typename = std::enable_if_t<int(sizeof...(N)) == Dim>>
+    MaterialFieldT(int ne, N... ngll)
+        : MaterialFieldT(ne, std::array<int, Dim>{ngll...}) {}
 
     // =========================================================================
     // Size information
@@ -61,104 +46,80 @@ public:
     /// Number of elements
     int NumElements() const { return ne_; }
 
-    /// Number of GLL points in x direction
-    int NumGLLx() const { return ngllx_; }
+    /// Number of GLL points in direction @a d
+    int NumGLL(int d) const { return ngll_[d]; }
+    int NumGLLx() const { return ngll_[0]; }
+    int NumGLLy() const { return ngll_[1]; }
+    int NumGLLz() const {
+        if constexpr (Dim == 3) { return ngll_[2]; } else { return 1; }
+    }
 
-    /// Number of GLL points in y direction
-    int NumGLLy() const { return nglly_; }
+    /// Number of GLL points of an element
+    int PointsPerElement() const {
+        int n = 1;
+        for (int m : ngll_) { n *= m; }
+        return n;
+    }
 
     /// Total size of flattened array
     int Size() const { return data_.Size(); }
 
     /// Memory usage in bytes
-    size_t MemoryUsage() const { return data_.Size() * sizeof(real_t); }
+    size_t MemoryUsage() const { return data_.Size() * sizeof(mfem::real_t); }
 
     // =========================================================================
     // Element access (for setup/debugging, not for hot loops)
     // =========================================================================
 
-    /// Access element (e, j, i) - read/write
-    real_t& operator()(int e, int j, int i) {
-        return data_[e * stride_e_ + j * ngllx_ + i];
+    /// Element (e, j, i) in 2D, (e, k, j, i) in 3D
+    template <typename... I>
+    mfem::real_t& operator()(int e, I... kji) {
+        return data_[Index(e, std::array<int, Dim>{kji...})];
     }
-
-    /// Access element (e, j, i) - read only
-    real_t operator()(int e, int j, int i) const {
-        return data_[e * stride_e_ + j * ngllx_ + i];
+    template <typename... I>
+    mfem::real_t operator()(int e, I... kji) const {
+        return data_[Index(e, std::array<int, Dim>{kji...})];
     }
 
     // =========================================================================
     // Bulk data access (for hot loops and MFEM operations)
     // =========================================================================
 
-    /// Get underlying MFEM Vector (read/write)
-    Vector& Data() { return data_; }
+    /// Get underlying MFEM Vector
+    mfem::Vector& Data() { return data_; }
+    const mfem::Vector& Data() const { return data_; }
 
-    /// Get underlying MFEM Vector (read only)
-    const Vector& Data() const { return data_; }
+    /// The raw host pointer, with nothing said to the memory manager.
+    ///
+    /// Deprecated in favour of HostRead/HostWrite. On a device build
+    /// a write through this lands in host memory that is still marked invalid,
+    /// and the next device read copies over it; a read through it can return
+    /// a host copy the device has already moved past. Neither says anything at
+    /// the time. ToParGridFunction used it at both ends and the smoothing tool
+    /// consequently saw its input as identically zero on a GPU, took the
+    /// zero-field early return, and returned the gradient unsmoothed.
+    ///
+    /// Only unit tests call it; it stays for anything outside the tree.
+    mfem::real_t* GetData() { return data_.GetData(); }
+    const mfem::real_t* GetData() const { return data_.GetData(); }
 
-    /// Get raw pointer (read/write)
-    real_t* GetData() { return data_.GetData(); }
-
-    /// Get raw pointer (read only)
-    const real_t* GetData() const { return data_.GetData(); }
-
-    /// Get read-only pointer (for MFEM device operations)
-    const real_t* Read() const { return data_.Read(); }
-
-    /// Get write pointer (for MFEM device operations)
-    real_t* Write() { return data_.Write(); }
-
-    /// Get read-write pointer (for MFEM device operations)
-    real_t* ReadWrite() { return data_.ReadWrite(); }
+    /// Pointers for MFEM device operations
+    const mfem::real_t* Read() const { return data_.Read(); }
+    mfem::real_t* Write() { return data_.Write(); }
+    mfem::real_t* ReadWrite() { return data_.ReadWrite(); }
 
     /// Get host write pointer (for CPU initialization code)
-    real_t* HostWrite() { return data_.HostWrite(); }
-
-    /// Get DeviceTensor view for efficient multi-dimensional access
-    /// Layout: [ngllx, nglly, ne] (column-major for MFEM compatibility)
-    auto View() const {
-        return Reshape(data_.Read(), ngllx_, nglly_, ne_);
-    }
-
-    auto ViewWrite() {
-        return Reshape(data_.Write(), ngllx_, nglly_, ne_);
-    }
-
-    /// Host-only view for reading (for CPU code like MassIntegrator)
-    auto ViewHost() const {
-        return Reshape(data_.HostRead(), ngllx_, nglly_, ne_);
-    }
-
-    /// Host-only view for writing (for CPU initialization code)
-    auto ViewHostWrite() {
-        return Reshape(data_.HostWrite(), ngllx_, nglly_, ne_);
-    }
-
-    // =========================================================================
-    // Initialization methods
-    // =========================================================================
-
-    /// Initialize from MFEM Coefficient at GLL points
-    void ProjectCoefficient(Coefficient& coef,
-                            const ParFiniteElementSpace& fes,
-                            const IntegrationRule& ir);
-
-    /// Initialize from another MaterialField
-    void CopyFrom(const MaterialField& other);
+    mfem::real_t* HostWrite() { return data_.HostWrite(); }
 
     /// Set all values to a constant
-    void SetConstant(real_t value);
-
-    /// Scale all values by a factor
-    void Scale(real_t factor);
+    void SetConstant(mfem::real_t value);
 
     // =========================================================================
-    // Conversion to ParGridFunction
+    // Conversion to and from ParGridFunction
     // =========================================================================
 
     /**
-     * @brief Convert MaterialField to ParGridFunction for visualization
+     * @brief Convert to a ParGridFunction
      *
      * Maps GLL-point values to the corresponding DOFs in the finite element space.
      * Assumes the FE space uses GLL nodes (as in SEM with H1 elements).
@@ -166,151 +127,47 @@ public:
      * @param fes Finite element space (must match dimensions)
      * @param gf Output grid function (will be resized if needed)
      */
-    void ToParGridFunction(const ParFiniteElementSpace& fes, ParGridFunction& gf) const;
+    void ToParGridFunction(const mfem::ParFiniteElementSpace& fes, mfem::ParGridFunction& gf) const;
+
+    /// As above, but entries whose `skip` marker is non-zero are not written,
+    /// and the grid function is zeroed first: a node shared with a skipped
+    /// element takes its value from the others, and a node only skipped
+    /// elements hold is zero. `skip` has one marker per value of this field.
+    void ToParGridFunction(const mfem::ParFiniteElementSpace& fes, mfem::ParGridFunction& gf,
+                           const std::vector<unsigned char>& skip) const;
 
     /**
-     * @brief Create and return a new ParGridFunction from this field
+     * @brief The values one to one into a discontinuous L2 Gauss-Lobatto space
      *
-     * @param fes Finite element space
-     * @return New ParGridFunction containing the field values (caller owns memory)
+     * The way to draw a field. The field holds a value at every point of every
+     * element, so a model is discontinuous across an element face, and an H1
+     * space has one DOF where two elements meet: ToParGridFunction gives it the
+     * value of the last element written, and the polynomial of the other
+     * element is bent to meet it. A two-layer model drawn that way shows values
+     * between and beyond its layers, and which ones depends on how the ranks
+     * split the mesh. An L2 Gauss-Lobatto space of the same order has a DOF at
+     * every point of every element, in the field's own order.
+     *
+     * @param gf  A grid function on an L2 Gauss-Lobatto space of this field's
+     *            order on the mesh it lives on (FieldVizWriter::PointSpace).
      */
-    ParGridFunction* ToParGridFunction(ParFiniteElementSpace* fes) const;
+    void ToL2GridFunction(mfem::ParGridFunction& gf) const;
 
-    // =========================================================================
-    // Conversion from ParGridFunction
-    // =========================================================================
-
-    /**
-     * @brief Create MaterialField from a ParGridFunction
-     *
-     * Inverse of ToParGridFunction: maps DOF values back to GLL-point storage.
-     *
-     * @param fes Finite element space
-     * @param gf Input grid function
-     * @return MaterialField with GLL-point values
-     */
-    static MaterialField FromParGridFunction(const ParFiniteElementSpace& fes,
-                                             const ParGridFunction& gf);
-
-    // =========================================================================
-    // Utility methods
-    // =========================================================================
-
-    /// Get minimum value across all points
-    real_t Min() const;
-
-    /// Get maximum value across all points
-    real_t Max() const;
-
-    /// Compute L2 norm
-    real_t Norml2() const { return data_.Norml2(); }
-
-    /// Print summary statistics
-    void PrintStats(std::ostream& os = mfem::out) const;
+    /// Inverse of ToParGridFunction: GLL-point values from DOF values.
+    static MaterialFieldT FromParGridFunction(const mfem::ParFiniteElementSpace& fes,
+                                              const mfem::ParGridFunction& gf);
 
 private:
-    Vector data_;           ///< Flattened storage [ne * nglly * ngllx]
-    int ne_ = 0;            ///< Number of elements
-    int ngllx_ = 0;         ///< GLL points in x
-    int nglly_ = 0;         ///< GLL points in y
-    int stride_e_ = 0;      ///< Stride between elements (= nglly * ngllx)
-};
-
-
-// =============================================================================
-// MaterialField3D
-// =============================================================================
-
-/**
- * @class MaterialField3D
- * @brief Flattened storage for 3D scalar material property at GLL points
- */
-class MaterialField3D {
-public:
-    MaterialField3D() = default;
-    MaterialField3D(int ne, int ngllx, int nglly, int ngllz);
-
-    int NumElements() const { return ne_; }
-    int NumGLLx() const { return ngllx_; }
-    int NumGLLy() const { return nglly_; }
-    int NumGLLz() const { return ngllz_; }
-    int Size() const { return data_.Size(); }
-    size_t MemoryUsage() const { return data_.Size() * sizeof(real_t); }
-
-    real_t& operator()(int e, int k, int j, int i) {
-        return data_[e * stride_e_ + k * stride_k_ + j * ngllx_ + i];
+    /// Entry of element e, point (k,) j, i
+    int Index(int e, const std::array<int, Dim>& kji) const {
+        int index = e;
+        for (int d = 0; d < Dim; d++) { index = index * ngll_[Dim - 1 - d] + kji[d]; }
+        return index;
     }
 
-    real_t operator()(int e, int k, int j, int i) const {
-        return data_[e * stride_e_ + k * stride_k_ + j * ngllx_ + i];
-    }
-
-    Vector& Data() { return data_; }
-    const Vector& Data() const { return data_; }
-    real_t* GetData() { return data_.GetData(); }
-    const real_t* GetData() const { return data_.GetData(); }
-    const real_t* Read() const { return data_.Read(); }
-    real_t* Write() { return data_.Write(); }
-    real_t* HostWrite() { return data_.HostWrite(); }
-
-    /// Get DeviceTensor view for efficient multi-dimensional access
-    /// Layout: [ngllx, nglly, ngllz, ne]
-    auto View() const {
-        return Reshape(data_.Read(), ngllx_, nglly_, ngllz_, ne_);
-    }
-
-    auto ViewWrite() {
-        return Reshape(data_.Write(), ngllx_, nglly_, ngllz_, ne_);
-    }
-
-    /// Host-only view for reading (for CPU code like MassIntegrator)
-    auto ViewHost() const {
-        return Reshape(data_.HostRead(), ngllx_, nglly_, ngllz_, ne_);
-    }
-
-    /// Host-only view for writing (for CPU initialization code)
-    auto ViewHostWrite() {
-        return Reshape(data_.HostWrite(), ngllx_, nglly_, ngllz_, ne_);
-    }
-
-    void ProjectCoefficient(Coefficient& coef, const ParFiniteElementSpace& fes,
-                            const IntegrationRule& ir);
-    void SetConstant(real_t value);
-
-    // =========================================================================
-    // Conversion to ParGridFunction
-    // =========================================================================
-
-    /**
-     * @brief Convert MaterialField3D to ParGridFunction for visualization
-     *
-     * Maps GLL-point values to the corresponding DOFs in the finite element space.
-     * Assumes the FE space uses GLL nodes (as in SEM with H1 elements).
-     *
-     * @param fes Finite element space (must match dimensions)
-     * @param gf Output grid function (will be resized if needed)
-     */
-    void ToParGridFunction(const ParFiniteElementSpace& fes, ParGridFunction& gf) const;
-
-    /**
-     * @brief Create and return a new ParGridFunction from this field
-     *
-     * @param fes Finite element space
-     * @return New ParGridFunction containing the field values (caller owns memory)
-     */
-    ParGridFunction* ToParGridFunction(ParFiniteElementSpace* fes) const;
-
-    /**
-     * @brief Inverse of ToParGridFunction — build a 3D MaterialField from a
-     * scalar ParGridFunction.
-     */
-    static MaterialField3D FromParGridFunction(const ParFiniteElementSpace& fes,
-                                                const ParGridFunction& gf);
-
-private:
-    Vector data_;
-    int ne_ = 0, ngllx_ = 0, nglly_ = 0, ngllz_ = 0;
-    int stride_e_ = 0, stride_k_ = 0;
+    mfem::Vector data_;                  ///< Flattened storage
+    int ne_ = 0;                         ///< Number of elements
+    std::array<int, Dim> ngll_{};        ///< GLL points per direction
 };
 
 }  // namespace SEM

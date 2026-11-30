@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Build a v2.0 SEMSWS HDF5 input file from simple CSV source/receiver lists.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Build an observation file from simple CSV source/receiver lists.
 
 This is the suggested workflow when a user has source / receiver tables
 exported from an external tool (geometry surveys, vibroseis logs, etc.)
@@ -30,13 +31,15 @@ sources.csv columns (header row required):
     For 2D space_dim=2, omit z / dz / Mxz / Myz / Mzz columns.
 
 receivers.csv columns:
-    shot_id, receiver_id, x, y[, z]
+    shot_id, receiver_id, x, y[, z][, label]
 
-Both shot_id and source_id / receiver_id must be positive integers and
-unique per shot. The script groups rows by shot_id automatically.
+Every position is absolute, so the file is placed as written. A station is
+one position (named by its `label`, else R0001, R0002, ... in order of first
+appearance), shared by the shots that list it; each shot records `--record`
+(PS by default) at its own receivers, through zero records that say so.
 
-For more advanced inputs (custom STFs, observed waveforms with weights),
-see `semsws_driver.io.hdf5_v2.{SourceEntry, ReceiverEntry, write_v2}`.
+For other inputs (custom STFs, observed records with weights, fibres,
+datums), see `semsws_driver.io.observation`.
 """
 
 from __future__ import annotations
@@ -53,10 +56,8 @@ import numpy as np
 # Allow running directly from the repo without `pip install`.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from semsws_driver.io import hdf5_schema as S
-from semsws_driver.io.hdf5_v2 import (
-    ReceiverEntry, ShotEntry, SourceEntry, write_v2,
-)
+from semsws_driver.io import observation_schema as S
+from semsws_driver.io.observation import Observation, Source, Station
 
 
 def ricker_samples(n: int, dt: float, freq: float, delay: float) -> np.ndarray:
@@ -93,57 +94,53 @@ def _read_moment_tensor(row: dict, space_dim: int) -> list[float]:
     return [float(row[k]) for k in ("mxx", "myy", "mzz", "mxy", "mxz", "myz")]
 
 
-def build_shots(
+def build_observation(
     *,
     sources_csv: Path,
     receivers_csv: Path,
     dt: float,
     n_samples: int,
     space_dim: int,
-) -> list[ShotEntry]:
+    t0: float = 0.0,
+    record: str = S.KEY_PS,
+) -> Observation:
     src_rows = _read_csv(sources_csv)
     rcv_rows = _read_csv(receivers_csv)
+    obs = Observation(dt=dt, n_samples=n_samples, space_dim=space_dim, t0=t0)
 
-    by_shot: dict[int, dict] = defaultdict(
-        lambda: {"sources": [], "receivers": []})
-
-    for row in src_rows:
-        sid = int(row["shot_id"])
+    sources: dict[int, list] = defaultdict(list)
+    for row in sorted(src_rows, key=lambda r: (int(r["shot_id"]), int(r["source_id"]))):
         kind = row["type"].strip().lower()
-        if kind not in (S.SOURCE_TYPE_PRESSURE, S.SOURCE_TYPE_FORCE,
-                        S.SOURCE_TYPE_MOMENT_TENSOR):
+        if kind not in S.SOURCE_TYPES:
             raise ValueError(
                 f"sources.csv: unknown type {kind!r} (allowed: pressure | "
                 f"force | moment_tensor)")
-        stf = ricker_samples(n_samples, dt,
-                              freq=float(row["freq"]),
-                              delay=float(row["delay"]))
-        entry = SourceEntry(
-            source_id=int(row["source_id"]),
-            type=kind,
-            position=_read_position(row, space_dim),
-            stf=stf,
-            direction=(_read_force_direction(row, space_dim)
-                       if kind == S.SOURCE_TYPE_FORCE else ()),
-            moment_tensor=(_read_moment_tensor(row, space_dim)
-                           if kind == S.SOURCE_TYPE_MOMENT_TENSOR else ()),
-            label=row.get("label", "") or "",
-        )
-        by_shot[sid]["sources"].append(entry)
+        stf = ricker_samples(n_samples, dt, freq=float(row["freq"]),
+                             delay=float(row["delay"]))
+        pos = _read_position(row, space_dim)
+        if kind == "force":
+            src = Source.force(pos, _read_force_direction(row, space_dim), stf)
+        elif kind == "moment_tensor":
+            src = Source.moment_tensor(pos, stf, m=_read_moment_tensor(row, space_dim))
+        else:
+            src = Source.pressure(pos, stf)
+        sources[int(row["shot_id"])].append(src)
 
+    name_at: dict[tuple, str] = {}
+    recorded: dict[int, list[str]] = defaultdict(list)
     for row in rcv_rows:
-        sid = int(row["shot_id"])
-        entry = ReceiverEntry(
-            receiver_id=int(row["receiver_id"]),
-            position=_read_position(row, space_dim),
-            label=row.get("label", "") or "",
-        )
-        by_shot[sid]["receivers"].append(entry)
+        pos = tuple(_read_position(row, space_dim))
+        if pos not in name_at:
+            name_at[pos] = (row.get("label") or "") or f"R{len(name_at) + 1:04d}"
+            obs.add_station(Station(name_at[pos], pos))
+        recorded[int(row["shot_id"])].append(name_at[pos])
 
-    return [ShotEntry(shot_id=sid,
-                      sources=by_shot[sid]["sources"],
-                      receivers=by_shot[sid]["receivers"])
-            for sid in sorted(by_shot.keys())]
+    shape = (n_samples,) if record == S.KEY_PS else (space_dim, n_samples)
+    for sid in sorted(sources):
+        shot = obs.add_shot(sid, sources[sid])
+        for name in recorded.get(sid, []):
+            shot.add_data(name, record, np.zeros(shape))
+    return obs
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -153,32 +150,31 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--receivers", required=True, type=Path)
     ap.add_argument("--output", "-o", required=True, type=Path)
     ap.add_argument("--dt", type=float, required=True,
-                    help="time step (seconds); must match simulation.time.dt")
+                    help="the record's time step (seconds)")
     ap.add_argument("--n-samples", type=int, required=True,
-                    help="number of time samples (must match simulation.time.steps)")
+                    help="the record's samples: the window every run computes")
     ap.add_argument("--space-dim", type=int, choices=(2, 3), default=2)
     ap.add_argument("--t0", type=float, default=0.0)
+    ap.add_argument("--record", default=S.KEY_PS, choices=S.STATION_KEYS,
+                    help="what every shot records at its receivers")
     ap.add_argument("--no-overwrite", action="store_true")
     args = ap.parse_args(argv)
 
-    shots = build_shots(
+    obs = build_observation(
         sources_csv=args.sources, receivers_csv=args.receivers,
         dt=args.dt, n_samples=args.n_samples, space_dim=args.space_dim,
+        t0=args.t0, record=args.record,
     )
-    if not shots:
+    if not obs.shots:
         print("error: no shots produced (empty CSVs?)", file=sys.stderr)
         return 1
-
-    out = write_v2(
-        path=args.output, shots=shots,
-        dt=args.dt, n_samples=args.n_samples, space_dim=args.space_dim,
-        t0=args.t0, overwrite=not args.no_overwrite,
-        created_by="examples/make_demo_inputs.py",
-    )
-    n_src = sum(len(s.sources) for s in shots)
-    n_rcv = sum(len(s.receivers) for s in shots)
+    if args.no_overwrite and args.output.exists():
+        print(f"error: {args.output} exists", file=sys.stderr)
+        return 1
+    out = obs.write(args.output)
+    n_src = sum(len(s.sources) for s in obs.shots.values())
     print(f"wrote {out}")
-    print(f"  {len(shots)} shot(s), {n_src} source(s), {n_rcv} receiver(s), "
+    print(f"  {len(obs.shots)} shot(s), {n_src} source(s), {len(obs.stations)} station(s), "
           f"dt={args.dt}, n_samples={args.n_samples}, space_dim={args.space_dim}")
     return 0
 

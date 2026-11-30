@@ -1,0 +1,19 @@
+#!/bin/bash
+#PBS -q debug-c
+#PBS -l select=2:mpiprocs=112:ncpus=112
+#PBS -l walltime=00:20:00
+#PBS -W group_list=YOUR_GROUP
+#PBS -j oe
+# Miyabi-C: two nodes, Intel MPI. 4 shots x 56 ranks run at once here.
+cd "$PBS_O_WORKDIR" || exit 1
+module purge
+module load gcc/11.4.1 impi/2021.10.0
+cat > doctor_run.yaml <<YAML
+run:
+  binary: semsws            # or an absolute path
+  scheduler: pbs
+  ranks_per_shot: 56
+  shots_per_job: 4
+  device_kind: cpu
+YAML
+semsws-driver doctor --config doctor_run.yaml --workdir doctor_c --probe --bench

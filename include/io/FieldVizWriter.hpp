@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file FieldVizWriter.hpp
  * @brief Reusable scalar-field visualisation writers (paraview/glvis/gmt)
@@ -23,16 +24,25 @@
 namespace SEM {
 namespace FieldVizWriter {
 
-using namespace mfem;
+using FieldList = std::vector<std::pair<std::string, mfem::ParGridFunction*>>;
 
-using FieldList = std::vector<std::pair<std::string, ParGridFunction*>>;
+/// The space a field at the GLL points is drawn on: discontinuous L2
+/// Gauss-Lobatto of the field's order, one DOF per element point, so every
+/// element shows its own values (MaterialFieldT::ToL2GridFunction).
+struct PointSpace {
+    PointSpace(mfem::ParMesh& mesh, int order)
+        : fec(order, mesh.Dimension(), mfem::BasisType::GaussLobatto),
+          fes(&mesh, &fec) {}
+    mfem::L2_FECollection fec;
+    mfem::ParFiniteElementSpace fes;
+};
 
 /// Write a ParaView (.pvd + .vtu) dataset under `<output_dir>/<subdir>/paraview/`.
 void WriteParaView(const std::string& output_dir,
                    const std::string& subdir,
                    const FieldList& fields,
                    const OutputFormatConfig& fmt,
-                   ParMesh* mesh);
+                   mfem::ParMesh* mesh);
 
 /// Write GLVis files (`<name>.gf` + shared `mesh.mesh`) under `<output_dir>/<subdir>/glvis/`.
 void WriteGLVis(const std::string& output_dir,
@@ -45,8 +55,17 @@ void WriteGMT(const std::string& output_dir,
               const std::string& subdir,
               const FieldList& fields,
               const OutputFormatConfig& fmt,
-              ParMesh& mesh,
+              mfem::ParMesh& mesh,
               MPI_Comm comm);
+
+/// Write in @a fmt, whichever of the three above it names. False, writing
+/// nothing, for a format that writes no scalar fields (OutputFormatTable).
+bool Write(const std::string& output_dir,
+           const std::string& subdir,
+           const FieldList& fields,
+           const OutputFormatConfig& fmt,
+           mfem::ParMesh& mesh,
+           MPI_Comm comm);
 
 }  // namespace FieldVizWriter
 }  // namespace SEM

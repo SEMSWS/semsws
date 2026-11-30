@@ -1,15 +1,15 @@
-"""Driver-side HDF5 v2.0 I/O."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The observation file (format 4.0): describe, place, read and merge."""
 
-from . import hdf5_schema
-from .hdf5_v2 import (
-    ReceiverEntry, ShotEntry, SourceEntry, merge_shot_outputs, write_v2,
+from . import observation_schema
+from .observation import (
+    Fibre, Observation, Records, Source, Station, is_placed, merge_shots, merge_sides,
+    pairs_against, read_records, shot_ids, zne_to_xyz,
 )
 
 __all__ = [
-    "hdf5_schema",
-    "ReceiverEntry",
-    "SourceEntry",
-    "ShotEntry",
-    "write_v2",
-    "merge_shot_outputs",
+    "observation_schema",
+    "Fibre", "Observation", "Records", "Source", "Station",
+    "is_placed", "merge_shots", "merge_sides", "pairs_against", "read_records",
+    "shot_ids", "zne_to_xyz",
 ]

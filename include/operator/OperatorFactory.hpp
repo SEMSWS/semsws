@@ -1,10 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file OperatorFactory.hpp
  * @brief Factory pattern for creating fully configured wave operators
  *
  * This file centralizes all operator creation logic:
- * - CreateWaveOperator2D: Creates and configures 2D operators
- * - CreateWaveOperator3D: Creates and configures 3D operators
+ * - CreateElasticOperator, CreateAcousticOperator, templates on the dimension
  *
  * Supported material types:
  * - Isotropic (elastic)
@@ -19,7 +19,7 @@
  *   config.dt = 0.001;
  *   config.damping = DampingConfig(lengths, alphas, attrs);
  *
- *   auto op = CreateWaveOperator2D(fes, order, material, config);
+ *   auto op = CreateElasticOperator<2>(fes, order, material, config);
  */
 
 #ifndef SEM_OPERATOR_FACTORY_HPP
@@ -30,6 +30,9 @@
 #include "material/ElasticMaterialBase.hpp"
 #include "material/AcousticMaterialBase.hpp"
 #include "common/Types.hpp"
+#include "operator/OceanLoad.hpp"
+
+#include <functional>
 #include <memory>
 
 namespace SEM {
@@ -41,14 +44,31 @@ namespace SEM {
  * Contains all optional configuration for setting up a wave operator.
  * Default-constructed config creates a basic operator without damping.
  *
- * Note: Viscoelasticity is now controlled via material.HasAttenuation()
+ * Note: Viscoelasticity is controlled via material.HasAttenuation()
  * and Q values are read directly from the material.
  */
 struct OperatorConfig {
     real_t dt = 0.0;                    ///< Time step (required for damping and viscoelastic)
+    real_t mass_unit = 1.0;             ///< Scales::SolidMass / FluidMass, or 1 (SI)
+    real_t stiffness_unit = 1.0;        ///< Scales::SolidStiffness / FluidStiffness, or 1
     DampingConfig damping;              ///< Sponge ABC configuration
-    Array<int> dirichlet_tdof;          ///< Dirichlet true DOFs (for RHS zeroing)
-    Array<int> dirichlet_ldof;          ///< Dirichlet local DOFs (for state vector enforcement)
+    Array<int> held_dofs;               ///< a fluid's boundary.dirichlet (AcousticOperator::HoldDofs)
+
+    /**
+     * @brief The water column carried on the free surface, or empty.
+     *
+     * Fills a vector with the mass of the water over each node (AddOceanLoad), and a
+     * vector field with the free surface's unit normal there; the operator
+     * applies the water to the normal component of the motion only (see
+     * OceanLoad.hpp). A callback
+     * rather than the ocean's own settings, so that the operator layer does
+     * not need to know what bathymetry is or where it comes from.
+     *
+     * Applies to 3D solid operators. An ocean on a two-dimensional section is
+     * not a water column, and the fluid side of a coupled run is the outer
+     * core, which has no free surface.
+     */
+    std::function<OceanLoadReport(Vector&, Vector&)> ocean_load;
 
     OperatorConfig() = default;
 
@@ -59,72 +79,36 @@ struct OperatorConfig {
 };
 
 
-// =============================================================================
-// 2D Elastic Operators
-// =============================================================================
-
 /**
- * @brief Create and fully configure a 2D elastic wave operator
+ * @brief Create and fully configure an elastic wave operator
  *
- * @param fes Finite element space (vector H1, dim=2)
+ * @param fes Finite element space (vector H1, vdim=Dim)
  * @param order Polynomial order
- * @param material Elastic material (any ElasticMaterialBase2D subclass)
+ * @param material Elastic material (any ElasticMaterialBaseT subclass)
  * @param config Optional configuration for damping
  * @return Fully configured elastic wave operator
  */
-std::unique_ptr<WaveOperator> CreateElasticOperator2D(
+template <int Dim>
+std::unique_ptr<WaveOperator> CreateElasticOperator(
     ParFiniteElementSpace& fes,
     int order,
-    const ElasticMaterialBase2D& material,
+    const ElasticMaterialBaseT<Dim>& material,
     const OperatorConfig& config = OperatorConfig());
 
 /**
- * @brief Create and fully configure a 2D acoustic wave operator
+ * @brief Create and fully configure an acoustic wave operator
  *
  * @param fes Finite element space (scalar H1)
  * @param order Polynomial order
- * @param material Acoustic material (any AcousticMaterialBase2D subclass)
+ * @param material Acoustic material (any AcousticMaterialBaseT subclass)
  * @param config Optional configuration for damping
  * @return Fully configured acoustic wave operator
  */
-std::unique_ptr<WaveOperator> CreateAcousticOperator2D(
+template <int Dim>
+std::unique_ptr<WaveOperator> CreateAcousticOperator(
     ParFiniteElementSpace& fes,
     int order,
-    const AcousticMaterialBase2D& material,
-    const OperatorConfig& config = OperatorConfig());
-
-// =============================================================================
-// 3D Elastic Operators
-// =============================================================================
-
-/**
- * @brief Create and fully configure a 3D elastic wave operator
- *
- * @param fes Finite element space (vector H1, dim=3)
- * @param order Polynomial order
- * @param material Elastic material (any ElasticMaterialBase3D subclass)
- * @param config Optional configuration for damping
- * @return Fully configured elastic wave operator
- */
-std::unique_ptr<WaveOperator> CreateElasticOperator3D(
-    ParFiniteElementSpace& fes,
-    int order,
-    const ElasticMaterialBase3D& material,
-    const OperatorConfig& config = OperatorConfig());
-
-/**
- * @brief Create and fully configure a 3D acoustic wave operator
- *
- * @param fes Finite element space (scalar H1)
- * @param order Polynomial order
- * @param material Acoustic material (any AcousticMaterialBase3D subclass)
- * @param config Optional configuration for damping
- * @return Fully configured acoustic wave operator
- */
-std::unique_ptr<WaveOperator> CreateAcousticOperator3D(
-    ParFiniteElementSpace& fes,
-    int order,
-    const AcousticMaterialBase3D& material,
+    const AcousticMaterialBaseT<Dim>& material,
     const OperatorConfig& config = OperatorConfig());
 
 }  // namespace SEM

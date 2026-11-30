@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Receiver output format consistency test.
 
@@ -26,6 +27,8 @@ TEST_ROOT = Path(__file__).parent.parent
 SCRIPTS_DIR = TEST_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 from compare_waveforms import read_sem_ascii  # noqa: E402
+sys.path.insert(0, str(TEST_ROOT))
+from conftest import sim_timeout  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -148,39 +151,20 @@ def read_hdf5_traces(outdir: Path, base_filename: str, source_id: str
     h5_path = outdir / f"{base_filename}{source_id}.h5"
     assert h5_path.exists(), f"HDF5 output missing: {h5_path}"
 
-    # v2.0 schema uses one canonical short form everywhere — this map is
-    # now an identity for documentation purposes.
-    channel_to_type = {
-        "PS":   "PS",
-        "DISP": "DISP",
-        "VEL":  "VEL",
-        "ACC":  "ACC",
-    }
-
     out: dict[tuple[str, str, int], np.ndarray] = {}
     real_dtype: np.dtype | None = None
     with h5py.File(h5_path, "r") as f:
-        # v2.0: receivers live under /shots/<source_id>/receivers/
-        assert f.attrs["format_version"].decode() if isinstance(
-            f.attrs["format_version"], bytes) else f.attrs["format_version"] \
-            == "2.0", "expected format_version 2.0"
-        rgrp = f["shots"][source_id]["receivers"]
-        for recv_name in rgrp.keys():
-            rg = rgrp[recv_name]
-            for ch_name in rg.keys():
-                if ch_name.startswith("weight_"):
-                    continue
-                type_name = channel_to_type.get(ch_name)
-                if type_name is None:  # skip unknown channels
-                    continue
-                arr = np.asarray(rg[ch_name])
-                if real_dtype is None:
-                    real_dtype = arr.dtype
-                if arr.ndim == 1:  # scalar pressure: (nt,)
-                    out[(recv_name, type_name, 0)] = arr
-                else:              # vector: (ncomp, nt)
-                    for comp in range(arr.shape[0]):
-                        out[(recv_name, type_name, comp)] = arr[comp, :]
+        assert f.attrs["format_version"] == "4.0", "expected an observation file (4.0)"
+        data = f["shots"][str(int(source_id))]["data"]
+        for type_name, g in data.items():
+            arr = np.asarray(g["data"])
+            real_dtype = arr.dtype if real_dtype is None else real_dtype
+            for i, recv_name in enumerate(n.decode() for n in g["name"][...]):
+                if arr.ndim == 2:          # scalar pressure: (rows, nt)
+                    out[(recv_name, type_name, 0)] = arr[i]
+                else:                      # vector: (rows, ncomp, nt)
+                    for comp in range(arr.shape[1]):
+                        out[(recv_name, type_name, comp)] = arr[i, comp]
     assert real_dtype is not None, "no receiver datasets found in HDF5"
     return out, real_dtype
 
@@ -253,8 +237,15 @@ def mutate_config(src: Path, dst_config: Path, outdir: Path, device: str) -> Non
 
 
 def run_simulation(executable: Path, np_procs: int, config: Path,
-                   mpi_cmd: str, cwd: Path, timeout: int = 600
+                   mpi_cmd: str, cwd: Path, timeout: int | None = None
                    ) -> tuple[bool, str]:
+    # The cap belongs with all the others. Sitting in a default argument
+    # it survived the sweep that moved the rest to sim_timeout, and on the
+    # cluster one of these spent 600.04 s under a 600 s cap on the CPU while
+    # the GPU run passed -- which reads as a device-dependent failure and
+    # is not one.
+    if timeout is None:
+        timeout = sim_timeout(900)
     if mpi_cmd == "srun":
         cmd = ["srun", "-n", str(np_procs), str(executable), "--config", str(config)]
     else:

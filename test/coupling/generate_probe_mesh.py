@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Generate a minimal GMSH mesh with two Physical Volumes for the fluid-solid
 coupling probe.
 

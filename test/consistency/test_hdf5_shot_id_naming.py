@@ -1,11 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verify HDF5 output naming reflects input shot_id.
 
-For each parametrised case, generates a synthetic v2.0 input HDF5 with a
-known shot_id and one or more sources, runs semsws, and asserts:
+For each parametrised case, builds an observation file with a known shot_id
+and one or more sources, runs semsws, and asserts:
 
-  input shot_id=N, sources [i_0, ..., i_{M-1}]
+  input shot_id=N, sources 1..M
     → output file: seis<N:04d>.h5
-    → internal:    /shots/<N:04d>/   with @shot_id = N
+    → internal:    /shots/<N>/ holding sources 1..M
 
 Usage:
     pytest test/consistency/test_hdf5_shot_id_naming.py --build-dir ./build -v
@@ -15,12 +16,16 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import h5py
 import numpy as np
 import pytest
 import yaml
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from conftest import make_observation, sim_timeout  # noqa: E402
 
 TEST_ROOT = Path(__file__).parent.parent
 BASE_CONFIG = TEST_ROOT / "waveform" / "2D" / "elastic" / "config.yaml"
@@ -41,40 +46,21 @@ def _ricker_samples(nt: int, dt: float, f0: float, t0: float,
 
 def _write_input_hdf5(path: Path, *, shot_id: int, source_ids: list[int],
                       space_dim: int, dt: float, n_samples: int,
-                      receiver_pos: tuple[float, float]) -> None:
-    """Synthesize a v2.0 input HDF5 with given shot_id and source ids.
-
-    All sources are pressure type at distinct positions; STF is the
-    same Ricker for each. Receiver list is a single PS receiver.
-    """
+                      receiver_pos: tuple[float, float], kind: str = "force",
+                      executable: Path, config: Path) -> None:
+    """An observation file with a given shot_id and its sources, one kind at
+    distinct positions, the same Ricker each, and a single station."""
+    from semsws_driver.io.observation import Observation, Source, Station
     samples = _ricker_samples(n_samples, dt, f0=10.0, t0=0.15)
-    with h5py.File(path, "w") as f:
-        f.attrs["format_version"] = "2.0"
-        f.attrs["dt"] = float(dt)
-        f.attrs["t0"] = 0.0
-        f.attrs["n_samples"] = np.int64(n_samples)
-        f.attrs["space_dim"] = np.int32(space_dim)
-        f.attrs["coord_system"] = "cartesian"
-        f.attrs["units"] = "SI"
-
-        gshot = f.create_group(f"shots/{shot_id:04d}")
-        gshot.attrs["shot_id"] = np.int32(shot_id)
-
-        gsrc = gshot.create_group("sources")
-        for idx, sid in enumerate(source_ids):
-            s = gsrc.create_group(f"S{sid:04d}")
-            s.attrs["id"] = np.int32(sid)
-            s.attrs["label"] = ""
-            s.attrs["type"] = "pressure"
-            # distinct positions to keep the assemble deterministic
-            s.attrs["position"] = np.asarray(
-                [500.0 + 50.0 * idx, 200.0], dtype=np.float64)[:space_dim]
-            s.create_dataset("stf", data=samples.astype(np.float64))
-
-        grecv = gshot.create_group("receivers")
-        r = grecv.create_group("R001")
-        r.attrs["position"] = np.asarray(receiver_pos, dtype=np.float64)[:space_dim]
-        # @types omitted → reader falls back to YAML receivers.type
+    obs = Observation(dt=dt, n_samples=n_samples, space_dim=space_dim)
+    obs.add_station(Station("R001", tuple(receiver_pos[:space_dim])))
+    sources = []
+    for idx, _ in enumerate(source_ids):
+        pos = (500.0 + 50.0 * idx, 200.0)[:space_dim]
+        sources.append(Source.force(pos, f=(0.0, 1.0), stf=samples) if kind == "force"
+                       else Source.pressure(pos, stf=samples))
+    obs.add_shot(shot_id, sources)
+    make_observation(executable, config, obs, path)
 
 
 def _materialise_config(base: Path, dst: Path, *, outdir: Path,
@@ -85,7 +71,8 @@ def _materialise_config(base: Path, dst: Path, *, outdir: Path,
     with open(base) as f:
         cfg = yaml.safe_load(f)
 
-    cfg.setdefault("simulation", {})["steps"] = SHORT_STEPS
+    cfg.setdefault("simulation", {}).pop("steps", None)   # the file sets the window
+    cfg["simulation"].pop("t0", None)
     cfg["simulation"]["directory"] = str(outdir)
     vis = cfg.get("vis") or {}
     if "wavefield" in vis:
@@ -111,7 +98,14 @@ def _materialise_config(base: Path, dst: Path, *, outdir: Path,
 
 
 def _run(executable: Path, np_procs: int, config: Path,
-         mpi_cmd: str, cwd: Path, timeout: int = 600) -> tuple[bool, str]:
+         mpi_cmd: str, cwd: Path, timeout: int | None = None) -> tuple[bool, str]:
+    # The cap belongs with all the others. Sitting in a default argument
+    # it survived the sweep that moved the rest to sim_timeout, and on the
+    # cluster one of these spent 600.04 s under a 600 s cap on the CPU while
+    # the GPU run passed -- which reads as a device-dependent failure and
+    # is not one.
+    if timeout is None:
+        timeout = sim_timeout(900)
     if mpi_cmd == "srun":
         cmd = ["srun", "-n", str(np_procs), str(executable),
                "--config", str(config)]
@@ -130,30 +124,18 @@ def _run(executable: Path, np_procs: int, config: Path,
 
 def _assert_h5_shot(path: Path, expected_shot_id: int,
                     expected_source_ids: list[int]) -> None:
-    """Open an output HDF5 and check /shots/<NNNN>/ key, @shot_id, and
-    that the only source(s) inside match the expected list."""
+    """Open an output HDF5 and check its one shot is /shots/<N>/ and holds
+    the expected sources."""
     assert path.exists(), f"missing output {path}"
     with h5py.File(path, "r") as f:
-        shots = f["/shots"]
-        keys = sorted(shots.keys())
-        assert keys == [f"{expected_shot_id:04d}"], (
-            f"{path}: /shots/ keys = {keys}, expected "
-            f"['{expected_shot_id:04d}']"
-        )
-        gshot = shots[f"{expected_shot_id:04d}"]
-        attr_shot_id = int(gshot.attrs["shot_id"])
-        assert attr_shot_id == expected_shot_id, (
-            f"{path}: /shots/<NNNN>/ @shot_id = {attr_shot_id}, "
-            f"expected {expected_shot_id}"
-        )
-
+        keys = sorted(f["/shots"].keys())
+        assert keys == [str(expected_shot_id)], (
+            f"{path}: /shots/ keys = {keys}, expected ['{expected_shot_id}']")
+        gshot = f[f"/shots/{expected_shot_id}"]
         if "sources" in gshot:
-            src_keys = sorted(gshot["sources"].keys())
-            expected_keys = sorted(f"S{sid:04d}" for sid in expected_source_ids)
-            assert src_keys == expected_keys, (
-                f"{path}: /shots/.../sources/ keys = {src_keys}, "
-                f"expected {expected_keys}"
-            )
+            src_keys = sorted(gshot["sources"].keys(), key=int)
+            assert src_keys == [str(i) for i in expected_source_ids], (
+                f"{path}: /shots/.../sources/ keys = {src_keys}")
 
 
 # --------------------------------------------------------------------------
@@ -178,15 +160,14 @@ def test_simultaneous_uses_shot_id_for_filename_and_internal(
     work = tmp_path_factory.mktemp(f"sim_shot{shot_id}")
     h5_input = work / "input.h5"
     source_ids = [1, 2, 3]
-    _write_input_hdf5(h5_input, shot_id=shot_id, source_ids=source_ids,
-                      space_dim=2, dt=1.0e-3, n_samples=SHORT_STEPS,
-                      receiver_pos=(800.0, 200.0))
-
     outdir = work / "out"
     outdir.mkdir()
     cfg = work / "config.yaml"
     _materialise_config(BASE_CONFIG, cfg, outdir=outdir, device=device_type,
                         h5_input=h5_input, shot_id=shot_id)
+    _write_input_hdf5(h5_input, shot_id=shot_id, source_ids=source_ids,
+                      space_dim=2, dt=1.0e-3, n_samples=SHORT_STEPS,
+                      receiver_pos=(800.0, 200.0), executable=executable, config=cfg)
 
     ok, msg = _run(executable.resolve(), np_procs, cfg, mpi_cmd, cwd=work)
     assert ok, f"semsws run failed:\n{msg}"
@@ -207,3 +188,17 @@ def test_simultaneous_uses_shot_id_for_filename_and_internal(
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_a_bundles_source_of_another_medium_is_refused(executable: Path, tmp_path: Path,
+                                                       device_type: str, mpi_cmd: str):
+    """The medium is elastic: a pressure there was read as a vertical force.
+    The kinds of a bundle are known only when it is read."""
+    h5_input = tmp_path / "input.h5"
+    cfg = tmp_path / "config.yaml"
+    _materialise_config(BASE_CONFIG, cfg, outdir=tmp_path / "out", device=device_type,
+                        h5_input=h5_input, shot_id=0)
+    _write_input_hdf5(h5_input, shot_id=0, source_ids=[1], space_dim=2, dt=1.0e-3,
+                      n_samples=SHORT_STEPS, receiver_pos=(800.0, 200.0), kind="pressure",
+                      executable=executable, config=cfg)
+    ok, msg = _run(executable.resolve(), 1, cfg, mpi_cmd, cwd=tmp_path)
+    assert not ok
+    assert "moment_tensor with an equal diagonal" in msg, msg[-2000:]

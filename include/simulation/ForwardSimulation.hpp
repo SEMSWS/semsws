@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file ForwardSimulation.hpp
  * @brief High-level forward simulation class with wavefield output support
@@ -13,11 +14,7 @@
  *   sim.LoadConfig("config.yaml")
  *      .SetupFromConfig();
  *
- *   if (sim.IsWavefieldOutputEnabled()) {
- *       sim.SetWavefieldWriter(
- *           std::make_unique<GLVisWavefieldWriter>(
- *               sim.OutputDir(), sim.WavefieldInterval()));
- *   }
+ *   sim.SetWavefieldWriters(std::move(writers));
  *
  *   sim.OnStep([](const SimulationState& s, auto& u, auto& v, auto& a) {
  *       // Custom per-step processing
@@ -32,6 +29,7 @@
 
 #include "simulation/SimulationFacade.hpp"
 #include "io/WavefieldWriter.hpp"
+#include "util/ProgressLogger.hpp"
 #include <memory>
 #include <vector>
 
@@ -70,21 +68,7 @@ public:
     // -------------------------------------------------------------------------
 
     /**
-     * @brief Set wavefield writer for output (single writer, backward compatible)
-     * @param writer Wavefield writer instance (takes ownership)
-     * @return Reference to this for chaining
-     */
-    Self& SetWavefieldWriter(std::unique_ptr<WavefieldWriter> writer);
-
-    /**
-     * @brief Add a wavefield writer to the output list
-     * @param writer Wavefield writer instance (takes ownership)
-     * @return Reference to this for chaining
-     */
-    Self& AddWavefieldWriter(std::unique_ptr<WavefieldWriter> writer);
-
-    /**
-     * @brief Set multiple wavefield writers at once
+     * @brief Set the wavefield writers
      * @param writers Vector of wavefield writer instances
      * @return Reference to this for chaining
      */
@@ -115,10 +99,11 @@ public:
 
 private:
     std::vector<std::unique_ptr<WavefieldWriter>> wavefield_writers_;
-    bool progress_enabled_ = true;
-    int progress_interval_ = 100;
-    std::string log_file_;  ///< Path to log file (empty = no file logging)
 
+    /// Shared with CoupledSimulationFacade so one line means the same thing
+    /// in both. Configured unlabelled, which is the format this class printed
+    /// when it kept its own copy.
+    ProgressLogger progress_;
 };
 
 // =============================================================================

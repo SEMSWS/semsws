@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file coupling_probe_interface.cpp
  * @brief Phase 2A probe — build FluidSolidInterface and dump its caches.
@@ -12,6 +13,8 @@
 #include <mfem.hpp>
 
 #include "coupling/FluidSolidInterface.hpp"
+#include "ToolArgs.hpp"
+#include "ToolMain.hpp"
 
 #include <iomanip>
 #include <iostream>
@@ -32,14 +35,15 @@ static int RunProbe(const std::string& mesh_file,
     ParSubMesh fluid_sub = ParSubMesh::CreateFromDomain(parent, fa);
     ParSubMesh solid_sub = ParSubMesh::CreateFromDomain(parent, sa);
 
-    H1_FECollection fec(order, Dim);
+    H1_FECollection fec(order, Dim, BasisType::GaussLobatto);
     ParFiniteElementSpace fluid_fes(&fluid_sub, &fec, 1,
                                     mfem::Ordering::byNODES);
     ParFiniteElementSpace solid_fes(&solid_sub, &fec, Dim,
                                     mfem::Ordering::byNODES);
 
     FluidSolidInterface<Dim> iface;
-    iface.Setup(parent, fluid_sub, solid_sub, fluid_attr, solid_attr,
+    iface.Setup(parent, fluid_sub, solid_sub,
+                std::vector<int>{fluid_attr}, std::vector<int>{solid_attr},
                 fluid_fes, solid_fes);
 
     const int nq_local = iface.NumLocalQuadPoints();
@@ -93,7 +97,6 @@ static int RunProbe(const std::string& mesh_file,
         // Last component (vdim=Dim-1) -> set equal to z at each scalar DOF.
         const int nscalar = solid_fes.GetNDofs();
         real_t* data = u_s.HostReadWrite();
-        const ParMesh* smesh_ptr = solid_fes.GetParMesh();
         const int zc = Dim - 1;  // index of z component in 3D, y in 2D
         for (int i = 0; i < nscalar; ++i) {
             // DOF index for component zc when ordering==byNODES:
@@ -207,7 +210,14 @@ static int RunProbe(const std::string& mesh_file,
     if (Mpi::Root()) {
         std::cout.precision(12);
         std::cout << "DIM=" << Dim << "\n";
-        std::cout << "INTERFACE_ATTR=" << iface.InterfaceAttribute() << "\n";
+        // Space-separated: a mesh may name more than one such boundary.
+        std::cout << "INTERFACE_ATTR=";
+        bool first = true;
+        for (int a : iface.InterfaceAttributes()) {
+            std::cout << (first ? "" : " ") << a;
+            first = false;
+        }
+        std::cout << "\n";
         std::cout << "NUM_LOCAL_QUAD=" << nq_local << "\n";
         std::cout << "NUM_GLOBAL_QUAD=" << nq_total << "\n";
         std::cout << "NUM_REMOTE_FLUID_OWNED_QUAD=" << nq_remote_fl_tot << "\n";
@@ -232,7 +242,7 @@ static int RunProbe(const std::string& mesh_file,
     return 0;
 }
 
-int main(int argc, char* argv[])
+static int Main(int argc, char* argv[])
 {
     Mpi::Init(argc, argv);
     Hypre::Init();
@@ -242,23 +252,24 @@ int main(int argc, char* argv[])
     int dim = 3;
     int fluid_attr = 1;
     int solid_attr = 2;
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        if      (a == "--mesh"        && i + 1 < argc) mesh_file  = argv[++i];
-        else if (a == "--order"       && i + 1 < argc) order      = std::stoi(argv[++i]);
-        else if (a == "--dim"         && i + 1 < argc) dim        = std::stoi(argv[++i]);
-        else if (a == "--fluid-attr"  && i + 1 < argc) fluid_attr = std::stoi(argv[++i]);
-        else if (a == "--solid-attr"  && i + 1 < argc) solid_attr = std::stoi(argv[++i]);
-    }
+    SEM::ToolArgs args("coupling_probe_interface", argc, argv);
+    args.Usage("Usage: coupling_probe_interface --mesh FILE.msh "
+               "[--order 4] [--dim 2|3] [--fluid-attr 1] [--solid-attr 2]\n");
+    args.Add({"--mesh"}, mesh_file);
+    args.Add({"--order"}, order);
+    args.Add({"--dim"}, dim);
+    args.Add({"--fluid-attr"}, fluid_attr);
+    args.Add({"--solid-attr"}, solid_attr);
+    if (!args.Parse()) { return args.ExitCode(); }
     if (mesh_file.empty()) {
-        if (Mpi::Root()) {
-            std::cerr << "Usage: coupling_probe_interface --mesh FILE.msh "
-                         "[--order 4] [--dim 2|3]\n";
-        }
-        return 1;
+        return args.Fail("--mesh is required");
     }
 
     if (dim == 2) return RunProbe<2>(mesh_file, order, fluid_attr, solid_attr);
     if (dim == 3) return RunProbe<3>(mesh_file, order, fluid_attr, solid_attr);
     return 1;
+}
+
+int main(int argc, char* argv[]) {
+    return SEM::RunToolMain(argc, argv, Main);
 }

@@ -1,0 +1,68 @@
+name: Ocean-bottom nodes in 3D, water over rock
+#
+# The 3D counterpart of ../ocean_bottom: a layer of water over rock in a box,
+# an air gun under the sea surface and a line of nodes buried one metre under
+# the seafloor. The seafloor is flat here, so the example needs no grid file;
+# the keys are the same as in 2D with one more axis.
+#
+# One file for both programs: the mesher reads `mesh.box`, the solver the mesh
+# it wrote.
+#
+#   box_mesh --config ocean_bottom_3d.yaml
+#   mpirun -np 4 semsws --config ocean_bottom_3d.yaml
+
+simulation:
+  dimension: 3
+  order: 4
+  dt: 2.0e-3
+  steps: 1000
+  directory: ./_ocean_bottom_3d
+  log_interval: 200
+
+mesh:
+  type: box
+  file: ocean_bottom_3d.mesh
+  max_freq: 5.0
+  ppw: 4.0
+  box:
+    origin: [0.0, 0.0, -1500.0]
+    size: [2000.0, 2000.0]
+    elements: [10, 10]
+    # Top down. `fluid: true` names the seam below the water `fluid_solid`,
+    # which is what `seafloor` resolves to.
+    bands:
+      - {name: water, thickness: 300.0, elements: 2, attribute: 1, fluid: true}
+      - {name: rock, thickness: 1200.0, elements: 6, attribute: 2}
+
+material:
+  type: coupled
+  fluid: {attribute: 1, type: isotropic_acoustic, format: constant,
+          vp: 1500.0, rho: 1020.0}
+  solid: {attribute: 2, type: isotropic_elastic, format: constant,
+          vp: 3000.0, vs: 1700.0, rho: 2400.0}
+
+boundary:
+  absorbing: {sides: [left, right, front, back, bottom], thickness: 300.0,
+              alpha: 9.0}
+  # The sea surface is p = 0. A fluid side left out is a rigid wall, not a
+  # free surface, so the water's top has to be named here.
+  dirichlet: [free_surface]
+
+sources:
+  # An air gun 10 m under the sea surface.
+  relative_to: surface
+  list:
+  - type: pressure
+    location: [1000.0, 1000.0, -10.0]
+    wavelet: {type: ricker, frequency: 4.0, delay: 0.3, amplitude: 1.0e6}
+
+receivers:
+  # Every node 1 m below the seafloor, along a line through the source.
+  relative_to: seafloor
+  depth_below: 1.0
+  type: [VEL]
+  output: {formats: [hdf5], filename: obn}
+  line: {start: [500.0, 1000.0, -1.0], end: [1500.0, 1000.0, -1.0], n_points: 11}
+
+device:
+  type: cpu

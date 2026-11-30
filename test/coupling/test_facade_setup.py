@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 CoupledSimulationFacade::SetupFromConfig splits a `material.type: coupled`
 YAML into two per-submesh materials. Runs under np=1 and np=2 to cover
@@ -13,6 +14,9 @@ import textwrap
 from pathlib import Path
 
 import pytest
+
+from mesher_probe import fluid_over_solid
+from conftest import sim_timeout  # noqa: E402
 
 
 TEST_DIR = Path(__file__).parent
@@ -32,43 +36,21 @@ def _parse_kv(stdout: str) -> dict[str, str]:
 
 
 @pytest.fixture(scope="module")
-def probe_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "coupling_probe_facade",   # CMake build dir
-        build_dir / "bin" / "coupling_probe_facade",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"coupling_probe_facade not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
+def probe_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "coupling_probe_facade")
 
 
 @pytest.fixture(scope="module")
-def gmsh_available() -> None:
-    try:
-        import gmsh  # noqa: F401
-    except ImportError:
-        pytest.skip("gmsh python module not installed")
-
-
-@pytest.fixture(scope="module")
-def setup_workspace(tmp_path_factory, gmsh_available) -> Path:
+def setup_workspace(tmp_path_factory, build_dir) -> Path:
     work = tmp_path_factory.mktemp("coupling_facade")
-    mesh_file = work / "probe.msh"
     # Wide-short aspect so METIS (which cuts along the longest axis) lands
     # orthogonal to the fluid/solid interface at z=Lz/2 — that way every
     # rank owns some fluid AND some solid elements even at np=2, avoiding
     # the zero-local-elements failure mode on a submesh FES.
-    subprocess.run(
-        ["python3", str(GENERATE_SCRIPT),
-         "--output", str(mesh_file),
-         "--lx", "600", "--ly", "300", "--lz", "200",
-         "--nx", "6", "--ny", "3", "--nz-half", "2"],
-        check=True, capture_output=True, text=True,
-    )
+    mesh_file = fluid_over_solid(build_dir, work, "facade_setup",
+                            lx=600, ly=300, lz=200,
+                            nx=6, ny=3,
+                            nz_half=2)
     # Minimal coupled YAML — boundary / sources / receivers are included to
     # satisfy YamlConfig::Validate(), but SetupFromConfig itself only touches
     # mesh + submeshes + materials in Phase 1.
@@ -145,7 +127,7 @@ def _run_facade_probe(exe: Path, yaml_file: Path, np_procs: int, mpi_cmd: str,
     else:
         cmd = [mpi_cmd, "-np", str(np_procs), str(exe),
                "--config", str(yaml_file), "--dim", str(dim)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(120),
                           cwd=yaml_file.parent)
     assert proc.returncode == 0, (
         f"facade probe exited {proc.returncode}\ncmd: {' '.join(cmd)}\n"

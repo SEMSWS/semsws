@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file MaterialWriter.cpp
  * @brief Implementation of MaterialWriter
@@ -8,100 +9,58 @@
  */
 
 #include "io/MaterialWriter.hpp"
+#include "util/Directories.hpp"
+#include "material/anisotropic_elastic/AnisotropicElasticMaterial.hpp"
 #include "io/FieldVizWriter.hpp"
 #include "material/ElasticMaterialBase.hpp"
 #include "material/AcousticMaterialBase.hpp"
 #include "material/MaterialField.hpp"
+#include "util/FESOrder.hpp"
 #include <algorithm>
-#include <cerrno>
 #include <cmath>
+#include <filesystem>
+#include <iostream>
 #include <memory>
-
-#ifndef __linux__
-#include <direct.h>
-#define mkdir(path, mode) _mkdir(path)
-#else
-#include <sys/stat.h>
-#endif
 
 namespace SEM {
 
 namespace {
 
-bool CreateDir(const std::string& path) {
-#ifdef __linux__
-    return (mkdir(path.c_str(), 0755) == 0 || errno == EEXIST);
-#else
-    return (_mkdir(path.c_str()) == 0 || errno == EEXIST);
-#endif
-}
-
 bool HasField(const std::vector<std::string>& fields, const std::string& name) {
     return std::find(fields.begin(), fields.end(), name) != fields.end();
 }
 
-// ============================================================================
-// MaterialField computation helpers
-// ============================================================================
-
-/// Vp for 2D elastic: kappa = lambda + mu, so lambda+2mu = kappa+mu
-/// Vp = sqrt((kappa + mu) / rho)
-void ComputeVp2D(const MaterialField& kappa, const MaterialField& mu,
-                  const MaterialField& rho, MaterialField& vp) {
-    const auto* k = kappa.Data().HostRead();
-    const auto* m = mu.Data().HostRead();
-    const auto* r = rho.Data().HostRead();
-    auto* out = vp.Data().HostWrite();
-    for (int i = 0; i < kappa.Data().Size(); ++i) {
-        out[i] = std::sqrt((k[i] + m[i]) / r[i]);
+/// The fields asked for, each drawn on `fes`, a FieldVizWriter::PointSpace. A
+/// material offers every field it has; one nobody asked for is not computed.
+class Collector {
+public:
+    Collector(ParFiniteElementSpace& fes, const std::vector<std::string>& wanted,
+              std::vector<std::pair<std::string, std::unique_ptr<ParGridFunction>>>& fields)
+        : fes_(fes), wanted_(wanted), fields_(fields) {}
+    template <typename Field>
+    void Add(const std::string& name, const Field& f) {
+        if (!HasField(wanted_, name)) { return; }
+        auto gf = std::make_unique<ParGridFunction>(&fes_);
+        f.ToL2GridFunction(*gf);
+        fields_.emplace_back(name, std::move(gf));
     }
-}
-
-/// Vp for 3D elastic: kappa = lambda + 2/3*mu, so lambda+2mu = kappa + 4/3*mu
-/// Vp = sqrt((kappa + 4/3*mu) / rho)
-void ComputeVp3D(const MaterialField3D& kappa, const MaterialField3D& mu,
-                  const MaterialField3D& rho, MaterialField3D& vp) {
-    const auto* k = kappa.Data().HostRead();
-    const auto* m = mu.Data().HostRead();
-    const auto* r = rho.Data().HostRead();
-    auto* out = vp.Data().HostWrite();
-    const real_t four_thirds = 4.0 / 3.0;
-    for (int i = 0; i < kappa.Data().Size(); ++i) {
-        out[i] = std::sqrt((k[i] + four_thirds * m[i]) / r[i]);
+    /// A field computed from others, point by point.
+    template <typename Field, typename Fn>
+    void Add(const std::string& name, const Field& a, const Field& b, const Field& c, Fn value) {
+        if (!HasField(wanted_, name)) { return; }
+        Field out(a);
+        const auto* x = a.Data().HostRead();
+        const auto* y = b.Data().HostRead();
+        const auto* z = c.Data().HostRead();
+        auto* w = out.Data().HostWrite();
+        for (int i = 0; i < out.Data().Size(); ++i) { w[i] = value(x[i], y[i], z[i]); }
+        Add(name, out);
     }
-}
-
-/// Vs = sqrt(mu / rho)
-template <typename Mu, typename Rho, typename Vs>
-void ComputeVs(const Mu& mu, const Rho& rho, Vs& vs) {
-    const auto* m = mu.Data().HostRead();
-    const auto* r = rho.Data().HostRead();
-    auto* out = vs.Data().HostWrite();
-    for (int i = 0; i < mu.Data().Size(); ++i) {
-        out[i] = std::sqrt(m[i] / r[i]);
-    }
-}
-
-/// Vp for acoustic: Vp = sqrt(kappa * inv_rho)
-template <typename Kappa, typename InvRho, typename Vp>
-void ComputeVpAcoustic(const Kappa& kappa, const InvRho& inv_rho, Vp& vp) {
-    const auto* k = kappa.Data().HostRead();
-    const auto* ir = inv_rho.Data().HostRead();
-    auto* out = vp.Data().HostWrite();
-    for (int i = 0; i < kappa.Data().Size(); ++i) {
-        out[i] = std::sqrt(k[i] * ir[i]);
-    }
-}
-
-/// rho = 1 / inv_rho
-template <typename InvRho, typename Rho>
-void ComputeRhoFromInvRho(const InvRho& inv_rho, Rho& rho) {
-    const auto* ir = inv_rho.Data().HostRead();
-    auto* out = rho.Data().HostWrite();
-    for (int i = 0; i < inv_rho.Data().Size(); ++i) {
-        out[i] = 1.0 / ir[i];
-    }
-}
+private:
+    ParFiniteElementSpace& fes_;
+    const std::vector<std::string>& wanted_;
+    std::vector<std::pair<std::string, std::unique_ptr<ParGridFunction>>>& fields_;
+};
 
 }  // anonymous namespace
 
@@ -120,26 +79,42 @@ void MaterialWriter::Write(const MaterialBase& material,
     // Create output directories
     std::string mat_dir = output_dir + "/material";
     if (rank == 0) {
-        CreateDir(output_dir);
-        CreateDir(mat_dir);
+        MakeDirectories(output_dir);
+        MakeDirectories(mat_dir);
     }
     MPI_Barrier(comm);
 
-    // Collect material fields as ParGridFunctions
+    // Collect material fields as ParGridFunctions, on the points they hold
+    // values at.
+    FieldVizWriter::PointSpace drawn(*fes.GetParMesh(), SafeFESOrder(fes));
     std::vector<std::pair<std::string, std::unique_ptr<ParGridFunction>>> owned_fields;
 
     switch (material.GetType()) {
         case MaterialType::IsotropicElastic:
-            CollectIsotropicElastic(material, fes, config, owned_fields);
+            CollectIsotropicElastic(material, drawn.fes, config, owned_fields);
             break;
         case MaterialType::IsotropicAcoustic:
-            CollectIsotropicAcoustic(material, fes, config, owned_fields);
+            CollectIsotropicAcoustic(material, drawn.fes, config, owned_fields);
+            break;
+        case MaterialType::AnisotropicElastic:
+            CollectAnisotropicElastic(material, drawn.fes, config, owned_fields);
             break;
         default:
             if (rank == 0) {
                 MFEM_WARNING("Material visualization not supported for this material type");
             }
             return;
+    }
+
+    for (const std::string& name : config.fields) {
+        const bool had = std::any_of(owned_fields.begin(), owned_fields.end(),
+                                     [&](const auto& f) { return f.first == name; });
+        if (!had && rank == 0) {
+            std::cerr << "WARNING: vis.material.fields: " << MaterialTypeToString(material.GetType())
+                      << " has no `" << name << "`"
+                      << (name[0] == 'q' ? " (a Q needs attenuation, and a fluid has no qmu)" : "")
+                      << "; it is not written\n";
+        }
     }
 
     // Build raw pointer pairs
@@ -153,23 +128,39 @@ void MaterialWriter::Write(const MaterialBase& material,
     // Write in each requested format (delegated to FieldVizWriter so the
     // runtime and offline `sem_viz` paths share one implementation).
     for (const auto& fmt : config.formats) {
-        if (fmt.type == "paraview") {
-            FieldVizWriter::WriteParaView(output_dir, "material",
-                                          field_ptrs, fmt, fes.GetParMesh());
-        } else if (fmt.type == "glvis") {
-            FieldVizWriter::WriteGLVis(output_dir, "material", field_ptrs);
-        } else if (fmt.type == "gmt") {
-            FieldVizWriter::WriteGMT(output_dir, "material",
-                                     field_ptrs, fmt, *fes.GetParMesh(), comm);
-        } else if (rank == 0) {
+        if (!FieldVizWriter::Write(output_dir, "material", field_ptrs, fmt,
+                                   *fes.GetParMesh(), comm) && rank == 0) {
             MFEM_WARNING("Unknown material output format: " + fmt.type);
         }
     }
 }
 
 // =============================================================================
-// CollectIsotropicElastic
+// What each material has
 // =============================================================================
+
+void MaterialWriter::CollectAnisotropicElastic(
+    const MaterialBase& material,
+    ParFiniteElementSpace& fes,
+    const MaterialOutputConfig& config,
+    std::vector<std::pair<std::string, std::unique_ptr<ParGridFunction>>>& fields) {
+
+    Collector out(fes, config.fields, fields);
+    auto collect = [&](const auto& mat, int dim) {
+        const auto& names = AnisotropicModuliNames(dim);
+        for (size_t k = 0; k < names.size(); k++) { out.Add(names[k], mat.C(k)); }
+        out.Add("rho", mat.Rho());
+        if (material.HasAttenuation()) {
+            out.Add("qkappa", mat.Qkappa());
+            out.Add("qmu", mat.Qmu());
+        }
+    };
+    if (fes.GetParMesh()->Dimension() == 2) {
+        collect(static_cast<const AnisotropicElasticMaterial&>(material), 2);
+    } else {
+        collect(static_cast<const AnisotropicElasticMaterial3D&>(material), 3);
+    }
+}
 
 void MaterialWriter::CollectIsotropicElastic(
     const MaterialBase& material,
@@ -177,95 +168,25 @@ void MaterialWriter::CollectIsotropicElastic(
     const MaterialOutputConfig& config,
     std::vector<std::pair<std::string, std::unique_ptr<ParGridFunction>>>& fields) {
 
-    int dim = fes.GetParMesh()->Dimension();
-
-    if (dim == 2) {
-        auto& mat = static_cast<const ElasticMaterialBase2D&>(material);
-
-        if (HasField(config.fields, "vp")) {
-            MaterialField vp_field(mat.Kappa());
-            ComputeVp2D(mat.Kappa(), mat.Mu(), mat.Rho(), vp_field);
-            auto gf = std::make_unique<ParGridFunction>(&fes);
-            vp_field.ToParGridFunction(fes, *gf);
-            fields.emplace_back("vp", std::move(gf));
+    Collector out(fes, config.fields, fields);
+    // lambda + 2 mu is kappa + mu in 2D and kappa + 4/3 mu in 3D.
+    auto collect = [&](const auto& mat, real_t of_mu) {
+        out.Add("vp", mat.Kappa(), mat.Mu(), mat.Rho(),
+                [of_mu](real_t k, real_t m, real_t r) { return std::sqrt((k + of_mu * m) / r); });
+        out.Add("vs", mat.Kappa(), mat.Mu(), mat.Rho(),
+                [](real_t, real_t m, real_t r) { return std::sqrt(m / r); });
+        out.Add("rho", mat.Rho());
+        if (material.HasAttenuation()) {
+            out.Add("qkappa", mat.Qkappa());
+            out.Add("qmu", mat.Qmu());
         }
-        if (HasField(config.fields, "vs")) {
-            MaterialField vs_field(mat.Mu());
-            ComputeVs(mat.Mu(), mat.Rho(), vs_field);
-            auto gf = std::make_unique<ParGridFunction>(&fes);
-            vs_field.ToParGridFunction(fes, *gf);
-            fields.emplace_back("vs", std::move(gf));
-        }
-        if (HasField(config.fields, "rho")) {
-            auto gf = std::make_unique<ParGridFunction>(&fes);
-            mat.Rho().ToParGridFunction(fes, *gf);
-            fields.emplace_back("rho", std::move(gf));
-        }
-        if (HasField(config.fields, "qkappa")) {
-            if (material.HasAttenuation()) {
-                auto gf = std::make_unique<ParGridFunction>(&fes);
-                mat.Qkappa().ToParGridFunction(fes, *gf);
-                fields.emplace_back("qkappa", std::move(gf));
-            } else {
-                MFEM_WARNING("qkappa requested but attenuation is disabled");
-            }
-        }
-        if (HasField(config.fields, "qmu")) {
-            if (material.HasAttenuation()) {
-                auto gf = std::make_unique<ParGridFunction>(&fes);
-                mat.Qmu().ToParGridFunction(fes, *gf);
-                fields.emplace_back("qmu", std::move(gf));
-            } else {
-                MFEM_WARNING("qmu requested but attenuation is disabled");
-            }
-        }
+    };
+    if (fes.GetParMesh()->Dimension() == 2) {
+        collect(static_cast<const ElasticMaterialBase2D&>(material), 1.0);
     } else {
-        // 3D
-        auto& mat = static_cast<const ElasticMaterialBase3D&>(material);
-
-        if (HasField(config.fields, "vp")) {
-            MaterialField3D vp_field(mat.Kappa());
-            ComputeVp3D(mat.Kappa(), mat.Mu(), mat.Rho(), vp_field);
-            auto gf = std::make_unique<ParGridFunction>(&fes);
-            vp_field.ToParGridFunction(fes, *gf);
-            fields.emplace_back("vp", std::move(gf));
-        }
-        if (HasField(config.fields, "vs")) {
-            MaterialField3D vs_field(mat.Mu());
-            ComputeVs(mat.Mu(), mat.Rho(), vs_field);
-            auto gf = std::make_unique<ParGridFunction>(&fes);
-            vs_field.ToParGridFunction(fes, *gf);
-            fields.emplace_back("vs", std::move(gf));
-        }
-        if (HasField(config.fields, "rho")) {
-            auto gf = std::make_unique<ParGridFunction>(&fes);
-            mat.Rho().ToParGridFunction(fes, *gf);
-            fields.emplace_back("rho", std::move(gf));
-        }
-        if (HasField(config.fields, "qkappa")) {
-            if (material.HasAttenuation()) {
-                auto gf = std::make_unique<ParGridFunction>(&fes);
-                mat.Qkappa().ToParGridFunction(fes, *gf);
-                fields.emplace_back("qkappa", std::move(gf));
-            } else {
-                MFEM_WARNING("qkappa requested but attenuation is disabled");
-            }
-        }
-        if (HasField(config.fields, "qmu")) {
-            if (material.HasAttenuation()) {
-                auto gf = std::make_unique<ParGridFunction>(&fes);
-                mat.Qmu().ToParGridFunction(fes, *gf);
-                fields.emplace_back("qmu", std::move(gf));
-            } else {
-                MFEM_WARNING("qmu requested but attenuation is disabled");
-            }
-        }
+        collect(static_cast<const ElasticMaterialBase3D&>(material), 4.0 / 3.0);
     }
 }
-
-// =============================================================================
-// CollectIsotropicAcoustic
-// =============================================================================
 
 void MaterialWriter::CollectIsotropicAcoustic(
     const MaterialBase& material,
@@ -273,75 +194,20 @@ void MaterialWriter::CollectIsotropicAcoustic(
     const MaterialOutputConfig& config,
     std::vector<std::pair<std::string, std::unique_ptr<ParGridFunction>>>& fields) {
 
-    int dim = fes.GetParMesh()->Dimension();
-
-    if (dim == 2) {
-        auto& mat = static_cast<const AcousticMaterialBase2D&>(material);
-
-        if (HasField(config.fields, "vp")) {
-            MaterialField vp_field(mat.Kappa());
-            ComputeVpAcoustic(mat.Kappa(), mat.InvRho(), vp_field);
-            auto gf = std::make_unique<ParGridFunction>(&fes);
-            vp_field.ToParGridFunction(fes, *gf);
-            fields.emplace_back("vp", std::move(gf));
-        }
-        if (HasField(config.fields, "rho")) {
-            MaterialField rho_field(mat.InvRho());
-            ComputeRhoFromInvRho(mat.InvRho(), rho_field);
-            auto gf = std::make_unique<ParGridFunction>(&fes);
-            rho_field.ToParGridFunction(fes, *gf);
-            fields.emplace_back("rho", std::move(gf));
-        }
-        if (HasField(config.fields, "vs")) {
-            MFEM_WARNING("vs is not available for acoustic materials");
-        }
-        if (HasField(config.fields, "qkappa")) {
-            if (material.HasAttenuation()) {
-                auto gf = std::make_unique<ParGridFunction>(&fes);
-                mat.Qkappa().ToParGridFunction(fes, *gf);
-                fields.emplace_back("qkappa", std::move(gf));
-            } else {
-                MFEM_WARNING("qkappa requested but attenuation is disabled");
-            }
-        }
-        if (HasField(config.fields, "qmu")) {
-            MFEM_WARNING("qmu is not available for acoustic materials");
-        }
+    Collector out(fes, config.fields, fields);
+    auto collect = [&](const auto& mat) {
+        const auto& inv_rho = mat.InvRho();
+        out.Add("vp", mat.Kappa(), inv_rho, inv_rho,
+                [](real_t k, real_t ir, real_t) { return std::sqrt(k * ir); });
+        out.Add("rho", inv_rho, inv_rho, inv_rho,
+                [](real_t ir, real_t, real_t) { return 1.0 / ir; });
+        if (material.HasAttenuation()) { out.Add("qkappa", mat.Qkappa()); }
+    };
+    if (fes.GetParMesh()->Dimension() == 2) {
+        collect(static_cast<const AcousticMaterialBase2D&>(material));
     } else {
-        // 3D
-        auto& mat = static_cast<const AcousticMaterialBase3D&>(material);
-
-        if (HasField(config.fields, "vp")) {
-            MaterialField3D vp_field(mat.Kappa());
-            ComputeVpAcoustic(mat.Kappa(), mat.InvRho(), vp_field);
-            auto gf = std::make_unique<ParGridFunction>(&fes);
-            vp_field.ToParGridFunction(fes, *gf);
-            fields.emplace_back("vp", std::move(gf));
-        }
-        if (HasField(config.fields, "rho")) {
-            MaterialField3D rho_field(mat.InvRho());
-            ComputeRhoFromInvRho(mat.InvRho(), rho_field);
-            auto gf = std::make_unique<ParGridFunction>(&fes);
-            rho_field.ToParGridFunction(fes, *gf);
-            fields.emplace_back("rho", std::move(gf));
-        }
-        if (HasField(config.fields, "vs")) {
-            MFEM_WARNING("vs is not available for acoustic materials");
-        }
-        if (HasField(config.fields, "qkappa")) {
-            if (material.HasAttenuation()) {
-                auto gf = std::make_unique<ParGridFunction>(&fes);
-                mat.Qkappa().ToParGridFunction(fes, *gf);
-                fields.emplace_back("qkappa", std::move(gf));
-            } else {
-                MFEM_WARNING("qkappa requested but attenuation is disabled");
-            }
-        }
-        if (HasField(config.fields, "qmu")) {
-            MFEM_WARNING("qmu is not available for acoustic materials");
-        }
+        collect(static_cast<const AcousticMaterialBase3D&>(material));
     }
 }
-
 
 }  // namespace SEM

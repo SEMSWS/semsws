@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end smoke: 1 shot, 1 receiver, 2D acoustic with the real SEMSWS.
 
 Skipped automatically when the binary is not built. Runs in /tmp; should
@@ -16,10 +17,8 @@ import pytest
 import yaml
 
 from semsws_driver import run
-from semsws_driver.io import hdf5_schema as S
-from semsws_driver.io.hdf5_v2 import (
-    ReceiverEntry, ShotEntry, SourceEntry, write_v2,
-)
+from semsws_driver.io import observation_schema as S
+from semsws_driver.io.observation import Observation, Source, Station, read_records
 
 def _find_binary() -> Path | None:
     """Locate `semsws` for smoke tests.
@@ -51,23 +50,18 @@ def _ricker_samples(n: int, dt: float, freq: float, delay: float) -> np.ndarray:
 
 
 def _make_inputs(path: Path, *, nt: int, dt: float):
-    src = SourceEntry(
-        source_id=1, type=S.SOURCE_TYPE_PRESSURE,
-        position=[500.0, 500.0],
-        stf=_ricker_samples(nt, dt, freq=10.0, delay=0.1),
-    )
-    rec = ReceiverEntry(
-        receiver_id=1, position=[700.0, 500.0], label="REC1",
-    )
-    write_v2(path, [ShotEntry(shot_id=0, sources=[src], receivers=[rec])],
-             dt=dt, n_samples=nt, space_dim=2)
+    obs = Observation(dt=dt, n_samples=nt, space_dim=2)
+    obs.add_station(Station("REC1", (700.0, 500.0)))
+    obs.add_shot(0, [Source.pressure((500.0, 500.0),
+                                     _ricker_samples(nt, dt, freq=10.0, delay=0.1))])
+    obs.write(path)
 
 
 def _make_template(binary: Path) -> dict:
     return {
         "name": "smoke_2d_acoustic",
         "simulation": {"dimension": 2, "order": 4, "mode": "forward",
-                       "steps": 200, "dt": 5e-4, "cfl_factor": 0.5,
+                       "dt": 5e-4, "cfl_factor": 0.5,
                        "log_interval": 200},
         "vis": {"wavefield": {"enabled": False}},
         "mesh": {"type": "internal",
@@ -114,25 +108,14 @@ def test_run_smoke_2d_acoustic(tmp_path: Path, binary: Path):
     seis = res.layout.shot_seismograms(0)
     assert seis.exists(), f"no {seis}"
     with h5py.File(str(seis), "r") as f:
-        # Schema basics
-        fv = f.attrs[S.ATTR_FORMAT_VERSION]
-        if isinstance(fv, bytes):
-            fv = fv.decode()
-        assert str(fv) == "2.0"
+        assert f.attrs[S.ATTR_FORMAT_VERSION] == S.FORMAT_VERSION
         assert int(np.asarray(f.attrs[S.ATTR_SPACE_DIM])) == 2
-        # Receiver group exists under /shots/0000/receivers/<exactly one>.
-        # SEMSWS C++ currently uses the user-friendly label as group name;
-        # the F8 ID-based naming is not yet enforced on the writer side.
-        rec_grp = f[f"{S.GROUP_SHOTS}/0000/{S.GROUP_RECEIVERS}"]
-        rec_names = list(rec_grp.keys())
-        assert len(rec_names) == 1
-        rec = rec_grp[rec_names[0]]
-        assert S.CHANNEL_PRESSURE in rec, \
-            f"missing PS dataset; rec keys: {list(rec.keys())}"
-        ps = np.asarray(rec[S.CHANNEL_PRESSURE])
-        assert ps.shape == (200,)
-        # Some non-zero waveform should have arrived at the receiver
-        assert np.any(np.abs(ps) > 1e-12)
+    rec = read_records(seis)
+    assert list(rec.data) == [("REC1", 0, S.KEY_PS)]
+    ps = rec.record("REC1", S.KEY_PS)
+    assert ps.shape == (200,)
+    # Some non-zero waveform should have arrived at the receiver
+    assert np.any(np.abs(ps) > 1e-12)
 
     # Manifest written, with per-shot start time populated.
     assert res.manifest_path is not None and res.manifest_path.exists()

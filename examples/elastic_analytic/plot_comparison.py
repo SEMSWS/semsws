@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Plot comparison of analytical vs synthetic seismograms for paper."""
 
 import os
@@ -14,7 +15,6 @@ stations = ["Z1", "Z5", "Z4"]
 offsets = ["5.0 km", "6.4 km", "7.2 km"]
 comps = ["x", "y", "z"]
 comp_labels = ["X", "Y", "Z"]
-comp_to_ref = {"x": "FXX", "y": "FXY", "z": "FXZ"}
 
 fig, axes = plt.subplots(len(stations), len(comps), figsize=(12, 7), sharex=True)
 
@@ -23,7 +23,7 @@ for i, (sta, offset) in enumerate(zip(stations, offsets)):
         ax = axes[i, j]
 
         # Load ref (analytic)
-        ref_data = np.loadtxt(os.path.join(ref_dir, f"XX.{sta}.{comp_to_ref[comp]}.semd"))
+        ref_data = np.loadtxt(os.path.join(ref_dir, f"{sta}_{comp}.d"))
         t_ref, u_ref = ref_data[:, 0], ref_data[:, 1]
 
         # Load results (synthetic)

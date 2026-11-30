@@ -1,4 +1,5 @@
-// adjoint_source_operator_test — Phase A of elastic 2D FWI plan.
+// SPDX-License-Identifier: GPL-3.0-or-later
+// adjoint_source_operator_test — the adjoint source's time operator.
 //
 // Verifies `AdjointSource::ApplyTimeOperator` against analytic derivatives,
 // and cross-checks the full (δJ/δm, δm/δu) chain via a finite-difference
@@ -23,28 +24,8 @@ using mfem::real_t;
 using SEM::AdjointSource;
 using SEM::ReceiverType;
 
-#define REQUIRE(expr) do { \
-    if (!(expr)) { \
-        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
-        std::exit(1); \
-    } \
-} while (0)
-
+#include "Require.hpp"
 // Mixed rel/abs: pass when either |a-b| < rel·max(|a|,|b|) or |a-b| < abs_tol.
-#define REQUIRE_NEAR_MIX(a, b, rel_tol, abs_tol) do { \
-    const real_t _A = static_cast<real_t>(a); \
-    const real_t _B = static_cast<real_t>(b); \
-    const real_t _den = std::max(std::abs(_A), std::abs(_B)); \
-    const real_t _abs = std::abs(_A - _B); \
-    if (_abs > (abs_tol) && _abs > (rel_tol) * _den) { \
-        std::fprintf(stderr, \
-            "FAIL %s:%d: |%.17g - %.17g| = %.3e (rel_tol=%.2e, abs_tol=%.2e)\n", \
-            __FILE__, __LINE__, _A, _B, _abs, (rel_tol), (abs_tol)); \
-        std::exit(1); \
-    } \
-} while (0)
-#define REQUIRE_NEAR_REL(a, b, tol) REQUIRE_NEAR_MIX(a, b, tol, 1e-6)
-
 // ----------------------------------------------------------------------------
 // Part 1 — Analytic verification of ApplyTimeOperator
 // ----------------------------------------------------------------------------
@@ -111,6 +92,31 @@ static void test_second_derivative_for_acc_and_ps() {
     std::puts("  [ok] ACC / PS: +d²/dt² matches analytic on quadratic");
 }
 
+// The adjoint source has to be the transpose of the measurement operator, and
+// for ACC/PS that is what the record ends turn on: zeroing the stencil's first
+// and last output would be the transpose of a different operator. The dropped
+// entries would be ~2r/dt², so x and y deliberately do not vanish at the ends.
+static void test_second_derivative_is_its_own_transpose() {
+    const int n = 257;
+    const real_t dt = 1e-3;
+    std::mt19937 rng(20260805);
+    std::uniform_real_distribution<real_t> uni(-1.0, 1.0);
+
+    std::vector<real_t> x(n), y(n);
+    for (int i = 0; i < n; ++i) { x[i] = uni(rng); y[i] = uni(rng); }
+
+    for (ReceiverType t : {ReceiverType::Acceleration, ReceiverType::Pressure}) {
+        std::vector<real_t> Ax = x, Ay = y;
+        AdjointSource::ApplyTimeOperator(Ax, dt, t);
+        AdjointSource::ApplyTimeOperator(Ay, dt, t);
+
+        real_t lhs = 0, rhs = 0;
+        for (int i = 0; i < n; ++i) { lhs += Ax[i] * y[i]; rhs += x[i] * Ay[i]; }
+        REQUIRE_NEAR_REL(lhs, rhs, 1e-5);
+    }
+    std::puts("  [ok] ACC / PS: <Ax,y> == <x,Ay> with x,y non-zero at the ends");
+}
+
 // ----------------------------------------------------------------------------
 // Part 2 — FD gradient check: (δJ/δs) · Δ ≈ (J(s+εΔ) − J(s−εΔ))/(2ε)
 //
@@ -123,36 +129,43 @@ static void test_second_derivative_for_acc_and_ps() {
 // ----------------------------------------------------------------------------
 
 // L2 waveform misfit: J = 0.5 ∫ w (s - d)² dt
-static real_t misfit_L2(const std::vector<real_t>& s,
+// Accumulated in double, and returned as one: the finite differences below
+// take (J+ - J-) at a step of 1e-2, which in float would round to zero. The
+// traces stay real_t -- it is the sum over them that has to be wider than the
+// terms, as in the solver's own misfit.
+static double misfit_L2(const std::vector<real_t>& s,
                         const std::vector<real_t>& d,
                         const std::vector<real_t>& w,
                         real_t dt) {
-    real_t J = 0.0;
+    double J = 0.0;
     const int n = static_cast<int>(s.size());
     for (int t = 0; t < n; ++t) {
-        real_t r = s[t] - d[t];
-        J += 0.5 * w[t] * r * r * dt;
+        const double r = static_cast<double>(s[t]) - static_cast<double>(d[t]);
+        J += 0.5 * static_cast<double>(w[t]) * r * r * static_cast<double>(dt);
     }
     return J;
 }
 
 // NC misfit (gradient-consistent form): J = 0.5 ∫ w (s/‖s‖ - d/‖d‖)² dt
-static real_t misfit_NC(const std::vector<real_t>& s,
+static double misfit_NC(const std::vector<real_t>& s,
                         const std::vector<real_t>& d,
                         const std::vector<real_t>& w,
                         real_t dt) {
-    real_t ns2 = 0, nd2 = 0;
+    double ns2 = 0.0, nd2 = 0.0;
     const int n = static_cast<int>(s.size());
+    const double dtd = static_cast<double>(dt);
     for (int t = 0; t < n; ++t) {
-        ns2 += s[t] * s[t] * w[t] * dt;
-        nd2 += d[t] * d[t] * w[t] * dt;
+        const double si = s[t], di = d[t], wi = w[t];
+        ns2 += si * si * wi * dtd;
+        nd2 += di * di * wi * dtd;
     }
-    if (ns2 <= 0 || nd2 <= 0) return 0.0;
-    real_t ns = std::sqrt(ns2), nd = std::sqrt(nd2);
-    real_t J = 0.0;
+    if (ns2 <= 0.0 || nd2 <= 0.0) return 0.0;
+    const double ns = std::sqrt(ns2), nd = std::sqrt(nd2);
+    double J = 0.0;
     for (int t = 0; t < n; ++t) {
-        real_t r = s[t] / ns - d[t] / nd;
-        J += 0.5 * w[t] * r * r * dt;
+        const double r = static_cast<double>(s[t]) / ns
+                       - static_cast<double>(d[t]) / nd;
+        J += 0.5 * static_cast<double>(w[t]) * r * r * dtd;
     }
     return J;
 }
@@ -194,17 +207,25 @@ static std::vector<real_t> apply_O(const std::vector<real_t>& s,
     if (type == ReceiverType::Displacement) {
         m = s;
     } else if (type == ReceiverType::Velocity) {
-        // d/dt via central (endpoints one-sided)
+        // d/dt, central and zero-extended, as ACC below
         real_t inv_2dt = 0.5 / dt;
-        for (int t = 1; t < n - 1; ++t) m[t] = (s[t+1] - s[t-1]) * inv_2dt;
-        m[0]     = (s[1] - s[0]) / dt;
-        m[n - 1] = (s[n - 1] - s[n - 2]) / dt;
+        for (int t = 0; t < n; ++t) {
+            real_t prev = (t > 0)     ? s[t-1] : real_t(0);
+            real_t next = (t < n - 1) ? s[t+1] : real_t(0);
+            m[t] = (next - prev) * inv_2dt;
+        }
     } else {
         // ACC or PS: d²/dt² (sign for PS absorbed: we treat m directly so sign
         // cancels when both obs and syn are transformed the same way).
+        // Zero-extended, with an output at every index — the same operator
+        // ApplyTimeOperator is the transpose of. Recording nothing at t=0 and
+        // t=N-1 would model a different O, and then the FD check below would
+        // be measuring the wrong pair.
         real_t inv_dt2 = 1.0 / (dt * dt);
-        for (int t = 1; t < n - 1; ++t) {
-            m[t] = (s[t+1] - 2.0 * s[t] + s[t-1]) * inv_dt2;
+        for (int t = 0; t < n; ++t) {
+            real_t prev = (t > 0)     ? s[t-1] : real_t(0);
+            real_t next = (t < n - 1) ? s[t+1] : real_t(0);
+            m[t] = (next - 2.0 * s[t] + prev) * inv_dt2;
         }
     }
     return m;
@@ -260,10 +281,11 @@ static void fd_check(const char* tag, bool use_NC, ReceiverType type) {
         sp[i] = s[i] + eps * delta[i];
         sm[i] = s[i] - eps * delta[i];
     }
-    real_t dJ_fd = (J(sp) - J(sm)) / (2.0 * eps);
+    const double dJ_fd = (J(sp) - J(sm)) / (2.0 * static_cast<double>(eps));
 
-    const real_t rel = std::abs(dJ_anal - dJ_fd)
-                     / std::max(std::abs(dJ_anal), std::abs(dJ_fd));
+    const double rel = std::abs(static_cast<double>(dJ_anal) - dJ_fd)
+                     / std::max(std::abs(static_cast<double>(dJ_anal)),
+                                std::abs(dJ_fd));
     std::printf("  [%s / %s] dJ_anal=%.6e  dJ_fd=%.6e  rel=%.2e\n",
                 tag, SEM::ReceiverTypeToString(type).c_str(),
                 dJ_anal, dJ_fd, rel);
@@ -281,6 +303,7 @@ int main() {
     test_identity_for_disp();
     test_first_derivative_for_vel();
     test_second_derivative_for_acc_and_ps();
+    test_second_derivative_is_its_own_transpose();
 
     std::puts("== Misfit-gradient FD consistency (8 cases) ==");
     for (auto type : {ReceiverType::Displacement, ReceiverType::Velocity,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SEMKernelDispatch.hpp
  * @brief Template dispatch macros for SEM integrator kernels
@@ -27,9 +28,9 @@
 // Key on both the mfem-level and project-level GPU flags. The project flag
 // (SEM_USE_HIP / SEM_USE_CUDA) is set by src/CMakeLists.txt in lock-step with
 // the mfem one and is reliably visible via -D on the compile line, whereas
-// MFEM_USE_HIP/CUDA depend on the installed mfem _config.hpp — on LUMI that
-// header has been observed not to propagate the flag, which silently disabled
-// the 3D-GPU instantiation clamp and overflowed gfx90a's 64 KB LDS limit.
+// MFEM_USE_HIP/CUDA depend on the installed mfem _config.hpp, which does not
+// always propagate the flag (without it the 3D-GPU instantiation clamp is off
+// and gfx90a's 64 KB LDS limit overflows).
 #if defined(MFEM_USE_CUDA) || defined(MFEM_USE_HIP) || \
     defined(SEM_USE_CUDA)  || defined(SEM_USE_HIP)
 #define SEM_USE_GPU 1
@@ -125,6 +126,29 @@
     #define SEM_DISPATCH_NGLL_3D(ngll, method, ...) \
         SEM_DISPATCH_NGLL(ngll, method, __VA_ARGS__)
 #endif
+
+// =============================================================================
+// Integrators templated on the dimension
+// =============================================================================
+
+/**
+ * @brief The dispatch of dimension `Dim`, a template parameter
+ */
+#define SEM_DISPATCH_NGLL_DIM(Dim, ngll, method, ...)                           \
+    if constexpr (Dim == 2) { SEM_DISPATCH_NGLL(ngll, method, __VA_ARGS__) }    \
+    else { SEM_DISPATCH_NGLL_3D(ngll, method, __VA_ARGS__) }
+
+/**
+ * @brief Declare the hand-written kernels of an integrator template
+ *
+ * `Integrator<2>::method<NGLL>` and `Integrator<3>::method<NGLL>` are written
+ * and instantiated in their own translation units under integ/kernels/.
+ */
+#define SEM_DECLARE_KERNELS(Integrator, method)                                  \
+    template<> template<int NGLL>                                               \
+    void Integrator<2>::method(const mfem::Vector&, mfem::Vector&) const;       \
+    template<> template<int NGLL>                                               \
+    void Integrator<3>::method(const mfem::Vector&, mfem::Vector&) const;
 
 // =============================================================================
 // Template Instantiation Macros

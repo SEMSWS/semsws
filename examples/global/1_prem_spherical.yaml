@@ -1,0 +1,93 @@
+name: Whole Earth, spherical PREM, coupled fluid-solid
+#
+# The configuration the code was validated in. Against mode summation
+# (modeslib: minosy for the eigenfunctions, nms for the seismograms) on the
+# same model, 51 traces gave a mean correlation of 0.9985, an amplitude ratio
+# of 1.0024 with an rms spread of 1.6%, zero lag, and no free parameter.
+#
+# Everything here is chosen to make that comparison mean something rather than
+# to be realistic: the sphere rather than the spheroid, no ocean, no
+# attenuation, and PREM with its crust left in two layers. Each of those is
+# turned on in a later example.
+#
+#   sphere_mesh --config 1_prem_spherical.mesh.yaml     # about a minute, 20 MB
+#   mpirun -np 4 semsws --config 1_prem_spherical.yaml
+#
+# The mesher writes 1_prem_spherical.mesh and a record beside it. The run reads
+# both and refuses to start if they disagree, so editing `ellipticity` here
+# without rebuilding stops the job instead of moving every station by 14 km.
+
+simulation:
+  dimension: 3
+  order: 4
+  # 0.06 s is what the mesh's own CFL report asks for at this resolution. The
+  # mesher prints the element that sets it: the 9.4 km lower crust.
+  dt: 0.06
+  steps: 120000          # two hours of wave, which is what modes need
+  cfl_factor: 0.3
+  directory: ./prem_spherical
+  log_interval: 10000
+  summary_file: summary.txt
+
+mesh:
+  type: cubed_sphere
+  file: 1_prem_spherical.mesh
+  # 0.004 Hz is a 250 s period, which is where mode summation has something to
+  # compare against. Raising it raises the element count as the cube.
+  max_freq: 0.004
+  ppw: 5.0
+material:
+  # The outer core is fluid and everything else is solid, so the run is
+  # coupled. The attribute numbers come from the model's layers and the mesher
+  # prints them under "Material regions" -- for PREM, 2 is the outer core.
+  type: coupled
+  fluid:
+    attributes: [2]
+    type: isotropic_acoustic
+    format: by_attribute_mixed
+    file: materials/prem_fluid.yaml
+  solid:
+    attributes: [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    type: isotropic_elastic
+    # One line per band, so which band is what is visible and any one of them
+    # can be replaced without touching the rest. See materials/prem_solid.yaml.
+    format: by_attribute_mixed
+    file: materials/prem_solid.yaml
+
+boundary: {}     # a whole Earth has no artificial boundary to absorb at
+
+sources:
+  list:
+  - type: moment_tensor
+    latitude: 0.0
+    longitude: 0.0
+    depth: 300000.0
+    # Receivers sit on the equator due east, where Mrt radiates no P-SV at all:
+    # with Mrt alone the vertical and radial components came back at 1e-20 m,
+    # which is round-off and not a comparison. Mrr and Mrp carry P-SV along
+    # this azimuth, Mtp carries SH.
+    moment_tensor: {Mrr: 1.0, Mtt: 0.0, Mpp: 0.0, Mrt: 0.0, Mrp: 1.0, Mtp: 1.0}
+    wavelet: {type: ricker, frequency: 0.002, delay: 600.0, amplitude: 1.0e20}
+
+receivers:
+  output:
+    formats: [ascii]
+    # Vertical, north and east at each station. On a whole Earth the Cartesian
+    # components mean nothing: x, y and z point somewhere different at every
+    # station.
+    frame: zne
+    filename: seismograms
+  type: [DISP]
+  list:
+  - {name: D010, latitude: 0.0, longitude:  10.0, depth: 0.0}
+  - {name: D030, latitude: 0.0, longitude:  30.0, depth: 0.0}
+  - {name: D050, latitude: 0.0, longitude:  50.0, depth: 0.0}
+  - {name: D070, latitude: 0.0, longitude:  70.0, depth: 0.0}
+  - {name: D090, latitude: 0.0, longitude:  90.0, depth: 0.0}
+  - {name: D110, latitude: 0.0, longitude: 110.0, depth: 0.0}
+  - {name: D130, latitude: 0.0, longitude: 130.0, depth: 0.0}
+  - {name: D150, latitude: 0.0, longitude: 150.0, depth: 0.0}
+  - {name: D170, latitude: 0.0, longitude: 170.0, depth: 0.0}
+
+device:
+  type: cpu

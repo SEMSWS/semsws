@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file TimeIntegrator.hpp
  * @brief Modern time integrators for wave equation
@@ -9,7 +10,6 @@
  * Key features:
  * - Clean interface with Init/Step pattern
  * - Works with any WaveOperator
- * - OpenMP-parallelized vector operations
  *
  * Example usage:
  *   SEM::NewmarkCentralDifference integrator;
@@ -26,6 +26,11 @@
 #include <mfem.hpp>
 #include "operator/Operator.hpp"
 
+#include <functional>
+#include <initializer_list>
+#include <memory>
+#include <string>
+
 namespace SEM {
 
 
@@ -34,6 +39,14 @@ using namespace mfem;
 // =============================================================================
 // ExplicitTimeIntegrator Base Class
 // =============================================================================
+
+/// One field a time step advances, and the operator it belongs to.
+struct SchemeField {
+    WaveOperator& op;
+    ParGridFunction& u;
+    ParGridFunction& v;
+    ParGridFunction& a;
+};
 
 /**
  * @class ExplicitTimeIntegrator
@@ -54,35 +67,63 @@ public:
      */
     virtual void Init(WaveOperator& op, real_t t0, real_t dt) = 0;
 
+    /// The time unit the state is held in (simulation.scaling); the step
+    /// arithmetic runs in it, the operator's time and dt stay in seconds.
+    virtual void SetTimeUnit(real_t time_unit) = 0;
+
+    /**
+     * @brief One step of fields that share a time -- the scheme itself.
+     *
+     * Every caller goes through here: the single-domain Step, the coupled
+     * fluid-solid step and the Born step. They differ only in `solve`, which
+     * sets every field's `a` from the `u` and `v` the fields hold when it is
+     * called -- ExplicitSolve, the staggered fluid -> interface -> solid
+     * solve, the step with the Born secondary source. A scheme may call it
+     * more than once a step (a Runge-Kutta stage each), with the stage state
+     * in the fields, and may leave an update of v by a multiple of a, and the
+     * taper, to the operator's mass inversion (WaveOperator::CarryStepEnd). `dt_loop` is
+     * the step in the state's time unit; the operator's time is the caller's
+     * to set before.
+     */
+    virtual void Advance(std::initializer_list<SchemeField> fields, real_t dt_loop,
+                         const std::function<void()>& solve) const = 0;
+
     /**
      * @brief Advance solution by one time step
      * @param u Displacement (in/out)
      * @param dudt Velocity (in/out)
      * @param dudt2 Acceleration (out)
-     * @param t Current time (updated)
+     * @param t_next Time at the end of this step, which the sources are
+     *        evaluated at. The caller forms it as t0 + (k + 1) dt from the step
+     *        index k, never by accumulating dt: a sum of dt drifts in single
+     *        precision, and a replayed segment, which starts from t0 + k dt,
+     *        would then see different source times than the pass it replays.
      * @param dt Time step
      */
     virtual void Step(ParGridFunction& u,
                       ParGridFunction& dudt,
                       ParGridFunction& dudt2,
-                      real_t& t, real_t dt) = 0;
-
-    /// Adjoint step — identical Newmark structure but the operator's
-    /// AdjointExplicitSolve is invoked in place of ExplicitSolve.
-    /// Default implementation falls back to Step for operators that are
-    /// self-adjoint and haven't overridden it.
-    virtual void AdjointStep(ParGridFunction& u,
-                             ParGridFunction& dudt,
-                             ParGridFunction& dudt2,
-                             real_t& t, real_t dt) {
-        Step(u, dudt, dudt2, t, dt);
-    }
+                      real_t t_next, real_t dt) = 0;
 
     /// Get current step number
     int CurrentStep() const { return step_; }
 
-    /// Check if this is the first step
-    bool IsFirstStep() const { return first_step_; }
+    /**
+     * @brief Put the integrator back where it was at @a step.
+     *
+     * `Init` leaves a latch set so that the first `Step` after it only zeroes
+     * the state: it does not set the operator's time, assemble a right-hand
+     * side or advance. So "step k" means "k calls have been made", and the
+     * state at step 1 is the state at step 0.
+     *
+     * Restoring a checkpoint restores the fields, the attenuation state, the
+     * step counter and the latch, so a replay from the step-0 checkpoint runs
+     * the same no-op first step as the recorded pass.
+     */
+    virtual void RewindTo(int step) {
+        step_ = step;
+        first_step_ = (step == 0);
+    }
 
 protected:
     int step_ = 0;
@@ -113,38 +154,34 @@ public:
 
     void Init(WaveOperator& op, real_t t0, real_t dt) override;
 
+    /// Step in units of `time_unit` seconds (simulation.scaling). Only the
+    /// update arithmetic sees dt / time_unit; `t` and the dt handed to the
+    /// operator stay in seconds, since the operator turns them into a step
+    /// index. A power of two, so the scaled dt is exact.
+    void SetTimeUnit(real_t time_unit) override { inv_time_unit_ = real_t(1) / time_unit; }
+
+    /// u += dt v + dt^2/2 a, v += dt/2 a; solve(); v += dt/2 a; Cerjan taper
+    /// -- each on every field, in that order. The corrector and the taper ride
+    /// on the operator's mass inversion, at the end of its solve
+    /// (WaveOperator::CarryStepEnd).
+    void Advance(std::initializer_list<SchemeField> fields, real_t dt_loop,
+                 const std::function<void()>& solve) const override;
+
     void Step(ParGridFunction& u,
               ParGridFunction& dudt,
               ParGridFunction& dudt2,
-              real_t& t, real_t dt) override;
-
-    void AdjointStep(ParGridFunction& u,
-                     ParGridFunction& dudt,
-                     ParGridFunction& dudt2,
-                     real_t& t, real_t dt) override;
-
-    /// Shared Newmark update body. @p adjoint selects between forward
-    /// ExplicitSolve and AdjointExplicitSolve; everything else is identical.
-    ///
-    /// Intentionally public (logically private): nvcc with
-    /// --expt-extended-lambda forbids defining an extended __host__
-    /// __device__ lambda inside a function with private or protected
-    /// access. StepImpl uses MFEM_FORALL internally, so it has to live
-    /// in the public section. Step / AdjointStep remain the supported
-    /// entry points.
-    void StepImpl(ParGridFunction& u,
-                  ParGridFunction& dudt,
-                  ParGridFunction& dudt2,
-                  real_t& t, real_t dt, bool adjoint);
+              real_t t_next, real_t dt) override;
 
 private:
     WaveOperator* op_ = nullptr;
-    real_t dt_ = 0.0;
-    static constexpr real_t beta_ = 0.0_r;
-    static constexpr real_t gamma_ = 0.5_r;
-    static constexpr real_t half_ = 0.5_r;
+    real_t inv_time_unit_ = 1.0;
 };
 
+
+/// The integrator `simulation.time_scheme` names (TimeSchemeNames()), with
+/// the state held in `time_unit` (1 for SI). Refuses an unknown name.
+std::unique_ptr<ExplicitTimeIntegrator> CreateTimeScheme(const std::string& name,
+                                                         real_t time_unit = 1);
 
 }  // namespace SEM
 

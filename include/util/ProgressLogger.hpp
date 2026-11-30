@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file ProgressLogger.hpp
  * @brief One-line-per-step progress output to stdout + log.txt, shared
@@ -38,8 +39,9 @@ public:
     /**
      * @brief Configure the logger. `interval <= 0` disables emission.
      *
-     * @param interval   Emit one line every `interval` steps (plus the
-     *                   final step). Use 0 to disable.
+     * @param interval   Emit one line every `interval` steps. Use 0 to
+     *                   disable. The last step gets a line only when it
+     *                   lands on the cadence.
      * @param log_path   If non-empty, append progress lines to this file
      *                   (rank 0 only; caller should create/truncate before
      *                   the time loop so appends start from a clean file).
@@ -69,6 +71,26 @@ public:
 
     bool Enabled() const { return interval_ > 0; }
 
+    /// Whether `step` is one this logger would actually print.
+    ///
+    /// Callers must gate on this, not on `Enabled()`, because the arguments to
+    /// `Tick` are evaluated before it can discard them: `Displacement().Min()`
+    /// is a device reduction with a full sync in it, and paying that on every
+    /// step of a twenty-thousand-step run to print one line in a hundred costs
+    /// the whole overlap between the wave kernels and the host. The step is
+    /// the same on every rank, so gating outside keeps `Tick`'s reduction
+    /// collective.
+    bool Due(int step) const { return interval_ > 0 && step % interval_ == 0; }
+
+    /**
+     * @brief Restart the wall clock the reported rate is measured against.
+     *
+     * `Configure` is called while the run is still being built, so without
+     * this the first steps/s figures carry the whole setup with them. Call
+     * it once at the top of the time loop.
+     */
+    void ResetClock() { wall_start_ = MPI_Wtime(); }
+
     /**
      * @brief Emit one progress line if `step % interval == 0`. Safe to
      *        call on every step; does nothing when disabled or off-cadence.
@@ -92,9 +114,9 @@ public:
         mfem::real_t u_min_global = 0.0;
         mfem::real_t u_max_global = 0.0;
         MPI_Allreduce(&u_min_local, &u_min_global, 1,
-                      HYPRE_MPI_REAL, MPI_MIN, comm_);
+                      MFEM_MPI_REAL_T, MPI_MIN, comm_);
         MPI_Allreduce(&u_max_local, &u_max_global, 1,
-                      HYPRE_MPI_REAL, MPI_MAX, comm_);
+                      MFEM_MPI_REAL_T, MPI_MAX, comm_);
 
         if (!is_root_) return;
 

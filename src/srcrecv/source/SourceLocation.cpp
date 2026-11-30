@@ -1,15 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SourceLocation.cpp
  * @brief Source location, shape function computation, and assembly
  *
  * PointSourceBase, SingleForceSource, MomentTensorSource implementations.
+ * Injection itself is PointSourceCollection::Assemble's, from the terms
+ * each source appends here.
  * Source location is done externally by PointSourceCollection::Setup()
  * via batch PointFinder (one collective call for all sources).
  */
 
 #include "srcrecv/Source.hpp"
+#include "srcrecv/Receiver.hpp"
 #include "material/Material.hpp"
 #include <mfem.hpp>
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 
@@ -22,44 +27,19 @@ namespace SEM {
 static Array<int> ComputeLexOrdering(int order, int dim)
 {
     const int ngll = order + 1;
+    const int total = dim == 2 ? ngll * ngll : ngll * ngll * ngll;
 
-    if (dim == 2) {
-        H1_QuadrilateralElement quad_fe(order);
-        const NodalFiniteElement* nodal_fe = &quad_fe;
-        const Array<int>& lex_ref = nodal_fe->GetLexicographicOrdering();
+    H1_QuadrilateralElement quad_fe(order, BasisType::GaussLobatto);
+    H1_HexahedronElement hex_fe(order, BasisType::GaussLobatto);
+    const NodalFiniteElement* nodal_fe =
+        dim == 2 ? static_cast<const NodalFiniteElement*>(&quad_fe) : &hex_fe;
+    const Array<int>& lex_ref = nodal_fe->GetLexicographicOrdering();
 
-        const int total = ngll * ngll;
-        Array<int> lex_ordering(total);
-
-        if (lex_ref.Size() > 0) {
-            for (int i = 0; i < total; i++) {
-                lex_ordering[i] = lex_ref[i];
-            }
-        } else {
-            for (int i = 0; i < total; i++) {
-                lex_ordering[i] = i;
-            }
-        }
-        return lex_ordering;
-    } else {
-        H1_HexahedronElement hex_fe(order);
-        const NodalFiniteElement* nodal_fe = &hex_fe;
-        const Array<int>& lex_ref = nodal_fe->GetLexicographicOrdering();
-
-        const int total = ngll * ngll * ngll;
-        Array<int> lex_ordering(total);
-
-        if (lex_ref.Size() > 0) {
-            for (int i = 0; i < total; i++) {
-                lex_ordering[i] = lex_ref[i];
-            }
-        } else {
-            for (int i = 0; i < total; i++) {
-                lex_ordering[i] = i;
-            }
-        }
-        return lex_ordering;
+    Array<int> lex_ordering(total);
+    for (int i = 0; i < total; i++) {
+        lex_ordering[i] = lex_ref.Size() > 0 ? lex_ref[i] : i;
     }
+    return lex_ordering;
 }
 
 // =============================================================================
@@ -68,7 +48,7 @@ static Array<int> ComputeLexOrdering(int order, int dim)
 
 PointSourceBase::PointSourceBase(int id, ParFiniteElementSpace* fes,
                                  const Vector& position)
-    : id_(id), fes_(fes), position_(position)
+    : external_id_(id), fes_(fes), position_(position)
 {
     dim_ = fes_->GetParMesh()->SpaceDimension();
 }
@@ -82,6 +62,15 @@ void PointSourceBase::SetLocation(int elem, int owner_rank,
     is_found_ = true;
 }
 
+void PointSourceBase::SetLocation(const ReceiverData& station) {
+    SetLocation(station.ElementIndex(), station.OwnerRank(), station.RefPosition(),
+                station.IsLocal());
+    if (!is_local_) return;
+    shape_ = station.CachedShape();
+    source_dofs_ = station.CachedVDofs();
+    ndof_ = shape_.Size();
+}
+
 void PointSourceBase::ComputeShapeFunctions() {
     if (!is_local_) return;
 
@@ -89,7 +78,7 @@ void PointSourceBase::ComputeShapeFunctions() {
     ndof_ = fe.GetDof();
 
     if (Mpi::Root()) {
-        std::cout << "Source " << id_
+        std::cout << "Source " << external_id_
                   << ": owner_rank=" << owner_rank_
                   << ", elem=" << elem_
                   << ", ref=(";
@@ -101,11 +90,7 @@ void PointSourceBase::ComputeShapeFunctions() {
     }
 
     IntegrationPoint ip;
-    if (dim_ == 2) {
-        ip.Set2(ref_position_[0], ref_position_[1]);
-    } else {
-        ip.Set3(ref_position_[0], ref_position_[1], ref_position_[2]);
-    }
+    ip.Set(ref_position_.GetData(), dim_);
 
     shape_.SetSize(ndof_);
     fe.CalcShape(ip, shape_);
@@ -136,7 +121,8 @@ SingleForceSource::SingleForceSource(int id, ParFiniteElementSpace* fes,
                                      const Vector& position,
                                      const MaterialField& kappa)
     : PointSourceBase(id, fes, position),
-      is_acoustic_(true), kappa_2d_(&kappa)
+      is_acoustic_(true), kappa_(&kappa.Data()),
+      kappa_n_{kappa.NumGLLx(), kappa.NumGLLy(), 1}
 {
 }
 
@@ -144,7 +130,8 @@ SingleForceSource::SingleForceSource(int id, ParFiniteElementSpace* fes,
                                      const Vector& position,
                                      const MaterialField3D& kappa)
     : PointSourceBase(id, fes, position),
-      is_acoustic_(true), kappa_3d_(&kappa)
+      is_acoustic_(true), kappa_(&kappa.Data()),
+      kappa_n_{kappa.NumGLLx(), kappa.NumGLLy(), kappa.NumGLLz()}
 {
 }
 
@@ -154,33 +141,21 @@ void SingleForceSource::ApplyAcousticScaling() {
     const FiniteElement& fe = *fes_->GetFE(elem_);
     const int order = fe.GetOrder();
     const int ngll = order + 1;
+    const int ngll_z = dim_ == 3 ? ngll : 1;
 
     real_t* shape_data = shape_.HostReadWrite();
 
-    if (kappa_2d_) {
-        Array<int> lex_ordering = ComputeLexOrdering(order, 2);
-        auto kappa_view = kappa_2d_->ViewHost();
+    if (kappa_) {
+        Array<int> lex_ordering = ComputeLexOrdering(order, dim_);
+        const real_t* kappa = kappa_->HostRead();
+        const int nx = kappa_n_[0], ny = kappa_n_[1], nz = kappa_n_[2];
 
-        for (int iy = 0; iy < ngll; iy++) {
-            for (int ix = 0; ix < ngll; ix++) {
-                int lex_idx = ix + iy * ngll;
-                int dof_idx = lex_ordering[lex_idx];
-                real_t kappa_val = kappa_view(ix, iy, elem_);
-                if (kappa_val > 0.0) {
-                    shape_data[dof_idx] /= kappa_val;
-                }
-            }
-        }
-    } else if (kappa_3d_) {
-        Array<int> lex_ordering = ComputeLexOrdering(order, 3);
-        auto kappa_view = kappa_3d_->ViewHost();
-
-        for (int iz = 0; iz < ngll; iz++) {
+        for (int iz = 0; iz < ngll_z; iz++) {
             for (int iy = 0; iy < ngll; iy++) {
                 for (int ix = 0; ix < ngll; ix++) {
                     int lex_idx = ix + (iy + iz * ngll) * ngll;
                     int dof_idx = lex_ordering[lex_idx];
-                    real_t kappa_val = kappa_view(ix, iy, iz, elem_);
+                    real_t kappa_val = kappa[ix + nx * (iy + ny * (iz + nz * elem_))];
                     if (kappa_val > 0.0) {
                         shape_data[dof_idx] /= kappa_val;
                     }
@@ -191,57 +166,69 @@ void SingleForceSource::ApplyAcousticScaling() {
 
     // Force host→device sync after modification
     shape_.Read();
-    pressure_scale_ = 1.0;
 
-    // Clear kappa pointers (no longer needed after scaling)
-    kappa_2d_ = nullptr;
-    kappa_3d_ = nullptr;
+    // Clear the kappa pointer (no longer needed after scaling)
+    kappa_ = nullptr;
 }
 
-void SingleForceSource::Assemble(int step, Vector& rhs) {
+void SingleForceSource::AppendTerms(std::vector<int>& vdof,
+                                    std::vector<real_t>& weight,
+                                    std::vector<int>& column) const {
     if (!is_local_ || !is_found_) return;
-
-    Vector stf_value;
-    stf_.GetValue(step, stf_value);
-
-    // Check if source is zero (after STF ends)
-    bool all_zero = true;
-    for (int c = 0; c < stf_value.Size(); c++) {
-        if (stf_value[c] != 0.0) { all_zero = false; break; }
-    }
-    if (all_zero) return;
-
-    const int ncomp = stf_value.Size();
-    const int vdim = fes_->GetVDim();
-    const int ndof = ndof_;
-
-    // Get device pointers
-    auto rhs_data = rhs.ReadWrite();
-    const auto shape_data = shape_.Read();
-    const auto dofs_data = source_dofs_.Read();
-
-    if (is_acoustic_) {
-        // Scalar field - add directly
-        const real_t scale = stf_value[0] * pressure_scale_;
-        mfem::forall(ndof, [=] MFEM_HOST_DEVICE (int i) {
-            const int dof = dofs_data[i];
-            AtomicAdd(rhs_data[dof], shape_data[i] * scale);
-        });
-    } else {
-        // Vector field - process each component
-        const int ncomp_actual = std::min(ncomp, vdim);
-        for (int c = 0; c < ncomp_actual; c++) {
-            const real_t stf_c = stf_value[c];
-            if (stf_c == 0.0) continue;
-            const int offset = c * ndof;
-            mfem::forall(ndof, [=] MFEM_HOST_DEVICE (int i) {
-                const int dof = dofs_data[offset + i];
-                AtomicAdd(rhs_data[dof], shape_data[i] * stf_c);
-            });
+    const real_t* shape = shape_.HostRead();
+    const int* dofs = source_dofs_.HostRead();
+    // Acoustic: one scalar term per dof, scaled by the first STF column.
+    // Elastic: component c of the force on dof c * ndof + i, one column each;
+    // columns beyond the space's vdim inject nothing.
+    const int ncomp = is_acoustic_ ? 1
+                    : std::min(stf_.NumComponents(), fes_->GetVDim());
+    for (int c = 0; c < ncomp; c++) {
+        for (int i = 0; i < ndof_; i++) {
+            vdof.push_back(dofs[c * ndof_ + i]);
+            weight.push_back(shape[i]);
+            column.push_back(c);
         }
     }
 }
 
+
+// =============================================================================
+// GaugeForceSource
+// =============================================================================
+
+GaugeForceSource::GaugeForceSource(int id, ParFiniteElementSpace* fes,
+                                   const ReceiverData& channel)
+    : PointSourceBase(id, fes, channel.Position())
+{
+    MFEM_VERIFY(channel.Das(), "GaugeForceSource: " << channel.Name()
+                << " is not a DAS channel");
+    // Located with its receiver; local wherever a part of the gauge is, which
+    // is where its terms are.
+    const std::vector<int>& vdofs = channel.TermVDofs();
+    const std::vector<real_t>& weights = channel.TermWeights();
+    SetLocation(-1, channel.OwnerRank(), channel.RefPosition(), !vdofs.empty());
+    if (!is_local_) return;
+    ndof_ = static_cast<int>(vdofs.size());
+    source_dofs_.SetSize(ndof_);
+    shape_.SetSize(ndof_);
+    for (int j = 0; j < ndof_; j++) {
+        source_dofs_[j] = vdofs[j];
+        shape_[j] = weights[j];
+    }
+}
+
+void GaugeForceSource::AppendTerms(std::vector<int>& vdof,
+                                   std::vector<real_t>& weight,
+                                   std::vector<int>& column) const {
+    if (!is_local_ || !is_found_) return;
+    const real_t* w = shape_.HostRead();
+    const int* dofs = source_dofs_.HostRead();
+    for (int j = 0; j < ndof_; j++) {
+        vdof.push_back(dofs[j]);
+        weight.push_back(w[j]);
+        column.push_back(0);
+    }
+}
 
 // =============================================================================
 // MomentTensorSource
@@ -261,11 +248,7 @@ void MomentTensorSource::ComputeEquivalentForces() {
     ElementTransformation* trans = fes_->GetElementTransformation(elem_);
 
     IntegrationPoint ip;
-    if (dim_ == 2) {
-        ip.Set2(ref_position_[0], ref_position_[1]);
-    } else {
-        ip.Set3(ref_position_[0], ref_position_[1], ref_position_[2]);
-    }
+    ip.Set(ref_position_.GetData(), dim_);
 
     trans->SetIntPoint(&ip);
 
@@ -284,31 +267,47 @@ void MomentTensorSource::ComputeEquivalentForces() {
             equivalent_force_[d * ndof_ + i] = force;
         }
     }
-
-    // Enable device memory for GPU-compatible source injection
-    equivalent_force_.UseDevice(true);
-    equivalent_force_.Read();
 }
 
-void MomentTensorSource::Assemble(int step, Vector& rhs) {
+void MomentTensorSource::AppendTerms(std::vector<int>& vdof,
+                                     std::vector<real_t>& weight,
+                                     std::vector<int>& column) const {
     if (!is_local_ || !is_found_) return;
+    const real_t* force = equivalent_force_.HostRead();
+    const int* dofs = source_dofs_.HostRead();
+    for (int idx = 0; idx < ndof_ * dim_; idx++) {
+        vdof.push_back(dofs[idx]);
+        weight.push_back(force[idx]);
+        column.push_back(0);
+    }
+}
 
-    const real_t stf_value = stf_.GetValue(step, 0);
+// =============================================================================
+// Peak load (simulation.scaling)
+// =============================================================================
 
-    if (stf_value == 0.0) return;
+namespace {
 
-    const int ndof = ndof_;
-    const int dim = dim_;
+real_t MaxAbs(const real_t* d, int n) {
+    real_t m = 0.0;
+    for (int i = 0; i < n; i++) { m = std::max(m, std::abs(d[i])); }
+    return m;
+}
 
-    auto rhs_data = rhs.ReadWrite();
-    const auto dofs_data = source_dofs_.Read();
-    const auto force_data = equivalent_force_.Read();
+}  // namespace
 
-    const int total_dofs = ndof * dim;
-    mfem::forall(total_dofs, [=] MFEM_HOST_DEVICE (int idx) {
-        const int dof = dofs_data[idx];
-        AtomicAdd(rhs_data[dof], force_data[idx] * stf_value);
-    });
+real_t PointSourceBase::PeakLoad() const {
+    if (!is_local_ || !is_found_) return 0.0;
+    const DenseMatrix& stf = stf_.Data();
+    return MaxAbs(shape_.HostRead(), shape_.Size()) *
+           MaxAbs(stf.HostRead(), stf.Height() * stf.Width());
+}
+
+real_t MomentTensorSource::PeakLoad() const {
+    if (!is_local_ || !is_found_) return 0.0;
+    const DenseMatrix& stf = stf_.Data();
+    return MaxAbs(equivalent_force_.HostRead(), equivalent_force_.Size()) *
+           MaxAbs(stf.HostRead(), stf.Height() * stf.Width());
 }
 
 }  // namespace SEM

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file HDF5SourceReceiverWriter.hpp
  * @brief Writer-side helpers that emit `/shots/<NNNN>/sources/...` into a
@@ -23,6 +24,11 @@ namespace SEM {
 /// `SourceConfig::Config{2D,3D}` plus the scalar STF samples
 /// (`SourceTimeFunction::FromConfig(...)` output).
 struct HDF5SourceWriteEntry {
+    /// What the source was asked to sit above its boundary, when its config
+    /// named one. Same meaning as a receiver's: `position` is where it ended
+    /// up, this is what was asked for, and neither gives the other.
+    real_t height_above_boundary = 0.0;
+    bool   has_height_above_boundary = false;
     int id = 0;
     std::string label;                   ///< @label (optional, may be empty)
     std::string type;                    ///< "force" | "pressure" | "moment_tensor"
@@ -36,23 +42,16 @@ struct HDF5SourceWriteEntry {
 
 /// Build descriptors from a 2D/3D SourceConfig. Generates the scalar STF
 /// samples by calling `SourceTimeFunction::FromConfig` on each wavelet
-/// (which already supports `type="hdf5"` with pre-loaded `stf_samples`).
+/// (which already supports `type="hdf5"` with pre-loaded `stf_samples`),
+/// at the bundle's times t0 + k dt, as a reader takes them.
 std::vector<HDF5SourceWriteEntry>
 BuildSourceWriteEntries(const SourceConfig::Config2D& cfg,
-                        int n_samples, real_t dt);
+                        int n_samples, real_t dt, real_t t0);
 
 std::vector<HDF5SourceWriteEntry>
 BuildSourceWriteEntries(const SourceConfig::Config3D& cfg,
-                        int n_samples, real_t dt);
+                        int n_samples, real_t dt, real_t t0);
 
-/// Emit `/shots/<shot_id>/sources/<S0001>/...` for each entry into the
-/// already-open shot group `shot_group` (HDF5 group hid_t). Caller is
-/// responsible for opening / closing the shot group itself.
-///
-/// Rank-0 only — the caller (ReceiverArray::SaveToHDF5) gates this.
-void WriteSourcesIntoShotGroup(hid_t shot_group,
-                               int space_dim,
-                               const std::vector<HDF5SourceWriteEntry>& entries);
 
 }  // namespace SEM
 

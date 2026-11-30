@@ -1,0 +1,46 @@
+# Earth model, as generate_prem wrote it
+model
+# table of the modes found
+per
+# eigenfunction files, by this name
+fct
+# spheroidal and toroidal
+0
+# two tolerances, and the frequency (rad/s) gravity perturbations end at
+1.E-9 1.E-9 0.
+# degrees 0-60, 0.1-20 mHz, up to 200 overtones
+0 60 0.1 20. 200
+# eigenfunctions are kept
+#   for one radial range
+1
+#   the whole sphere
+00. 6371000.
+# switches
+# a forced lowest frequency
+F
+# no gravity at all
+T
+# no skipped starting levels
+F
+# no physical dispersion (no reference period)
+F
+# no check of each mode
+F
+# the remedy for awkward modes
+T
+# the rescue of a missing mode
+T
+# no restart
+F
+# no systematic search
+F
+# modes that fail are dropped
+F
+# output format
+ipg
+# ray threshold
+.0001
+# starting level
+000
+# no homogenisation correction in the layers
+.false.

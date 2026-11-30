@@ -1,16 +1,17 @@
 #!/bin/bash -l
+# SPDX-License-Identifier: GPL-3.0-or-later
 # ============================================================
 # 3D Elastic Analytic Benchmark
 #
 # Validates SEMSWS against the Aki & Richards analytical solution
-# for a Mrp double-couple point source in a homogeneous elastic full-space.
+# for a double-couple point source in a homogeneous elastic full-space.
 #
 # Usage:
 #   bash run_benchmark.sh [NPROCS]         # default NPROCS=4
 #
 # Prereqs:
 #   - SEMSWS build at ../../build/src/semsws
-#   - Python (numpy) for generate_analytical.py
+#   - Python (numpy, pyyaml) for the analytical references
 # ============================================================
 
 set -e
@@ -31,7 +32,7 @@ echo "=========================================="
 # Step 1: Generate analytical references
 echo ""
 echo "=== Step 1: Generate analytical references ==="
-python3 generate_analytical.py
+python3 "${REPO_ROOT}/test/waveform/3D/elastic_analytic/generate_analytical.py" config.yaml
 
 # Step 2: Run SEMSWS simulation
 echo ""
@@ -45,8 +46,7 @@ echo "=== Step 3: Compare results ==="
 echo "Comparing results vs ref..."
 for station in Z1 Z2 Z3 Z4 Z5 Z6; do
     for comp in x y z; do
-        COMP_UPPER=$(echo "$comp" | tr 'a-z' 'A-Z')
-        ref_file="ref/XX.${station}.FX${COMP_UPPER}.semd"
+        ref_file="ref/${station}_${comp}.d"
         res_file="results/${station}_${comp}_0000.d"
         if [ ! -f "$res_file" ]; then
             echo "  MISSING: ${res_file}"
@@ -58,7 +58,7 @@ for station in Z1 Z2 Z3 Z4 Z5 Z6; do
             if (sum_r2 > 0) printf "%.6f", sqrt(sum_d2/sum_r2);
             else printf "0.000000";
         }')
-        echo "  ${station}.FX${COMP_UPPER}: L2_err=${err}"
+        echo "  ${station}_${comp}: L2_err=${err}"
     done
 done
 

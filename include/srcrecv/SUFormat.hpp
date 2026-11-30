@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SUFormat.hpp
  * @brief Seismic Unix (SU) trace header definition for receiver output

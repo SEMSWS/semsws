@@ -1,12 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file Visco_IsotropicAcousticSensitivity2D.hpp
- * @brief Sensitivity kernel for 2D visco-acoustic isotropic media
+ * @brief Former name of the 2D visco-acoustic sensitivity kernel
  *
- * Same κ and ρ kernels as the non-attenuating case.
- * The effect of attenuation is already included in the forward/adjoint wavefields.
- * Q gradient is not computed (future work).
+ * Unused: an attenuating acoustic medium is an IsotropicAcousticMaterial with
+ * attenuation on, and IsotropicAcousticSensitivity2D handles it itself -- the
+ * memory path into K_ρ, and kernel_qinv_kappa when
+ * inversion.sensitivity_q_kernel is set.
  *
- * This is a typedef alias — visco-acoustic uses the same kernel class.
+ * Kept only as an alias of that class.
  */
 
 #ifndef SEM_VISCO_ISOTROPIC_ACOUSTIC_SENSITIVITY_2D_HPP

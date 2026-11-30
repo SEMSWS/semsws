@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Allocation detection and per-shot Slot pool.
 
 Detects the current scheduler (SLURM, PJM, PBS, LSF, or local) and exposes a
@@ -33,6 +34,9 @@ class Allocation:
     job_id: str = ""
     env_seen: dict[str, str] = field(default_factory=dict)
     env_missing_used_default: list[str] = field(default_factory=list)
+    #: The CPU ids slots are carved from, when the allocation knows them
+    #: (local: the driver's own affinity). None: 0 .. cpus_per_node-1.
+    cpu_ids: Optional[list[int]] = None
 
     @property
     def n_nodes(self) -> int:
@@ -557,7 +561,17 @@ def _local_allocation(
     """Local allocation. YAML overrides shape the carved slot layout the
     same way they do for batch schedulers (uniformity), even though the
     actual dispatch is to subprocesses on this host."""
-    cpus = cores_override if cores_override else (os.cpu_count() or 1)
+    # The CPUs this driver may use, not the machine's count: started under
+    # `taskset -c 3-5` (or a cgroup), it carves its slots from 3-5. Counting
+    # 0..cpu_count-1 instead gave every driver on the host the same slots, so
+    # several FWI runs started side by side pinned all their shots to the
+    # same few cores -- five runs, fifteen ranks on CPUs 17-19, each at a
+    # fifth of a core, with the other seventeen idle.
+    allowed = _allowed_cpus()
+    if cores_override:
+        allowed = (allowed[:cores_override] if cores_override <= len(allowed)
+                   else list(range(cores_override)))
+    cpus = len(allowed)
     gpus = gpus_override if gpus_override is not None else _probe_gpus_local()
     nodes = list(nodes_override) if nodes_override else [socket.gethostname()]
     ranks = ranks_override if ranks_override else cpus
@@ -570,7 +584,16 @@ def _local_allocation(
         job_id="local",
         env_seen={},
         env_missing_used_default=[],
+        cpu_ids=allowed,
     )
+
+
+def _allowed_cpus() -> list[int]:
+    """CPU ids this process may run on, ascending."""
+    try:
+        return sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return list(range(os.cpu_count() or 1))
 
 
 def _manual_allocation(
@@ -629,8 +652,11 @@ def _build_cpu_blocks(
     cpus_per_slot: int,
     cpu_to_numa: dict[int, int],
     numa_aware: bool,
+    cpu_ids: Optional[list[int]] = None,
 ) -> list[list[int]]:
     """Split per-node CPUs into per-slot CPU id blocks.
+
+    `cpu_ids`: the CPUs to carve from (default 0 .. cpus_per_node-1).
 
     numa_aware=False (or no NUMA topology) → contiguous blocks
     [0..M), [M..2M), … of size `cpus_per_slot`.
@@ -640,16 +666,16 @@ def _build_cpu_blocks(
     boundary only if `cpus_per_slot` exceeds one NUMA's size (in which
     case multi-NUMA blocks are allowed but warned).
     """
+    ids = list(cpu_ids) if cpu_ids is not None else list(range(cpus_per_node))
     if not numa_aware or not cpu_to_numa:
-        n_blocks = cpus_per_node // cpus_per_slot if cpus_per_slot > 0 else 0
-        return [
-            list(range(j * cpus_per_slot, (j + 1) * cpus_per_slot))
-            for j in range(n_blocks)
-        ]
+        n_blocks = len(ids) // cpus_per_slot if cpus_per_slot > 0 else 0
+        return [ids[j * cpus_per_slot:(j + 1) * cpus_per_slot]
+                for j in range(n_blocks)]
 
     # Group CPUs by NUMA preserving CPU-id order within each NUMA.
+    allowed = set(ids)
     by_numa: dict[int, list[int]] = {}
-    for cpu_id in sorted(c for c in cpu_to_numa.keys() if c < cpus_per_node):
+    for cpu_id in sorted(c for c in cpu_to_numa.keys() if c in allowed):
         by_numa.setdefault(cpu_to_numa[cpu_id], []).append(cpu_id)
 
     if not by_numa:
@@ -671,11 +697,9 @@ def _build_cpu_blocks(
             cpus_per_slot,
             max(len(c) for c in by_numa.values()),
         )
-        n = cpus_per_node // cpus_per_slot
-        blocks = [
-            list(range(j * cpus_per_slot, (j + 1) * cpus_per_slot))
-            for j in range(n)
-        ]
+        n = len(ids) // cpus_per_slot
+        blocks = [ids[j * cpus_per_slot:(j + 1) * cpus_per_slot]
+                  for j in range(n)]
     return blocks
 
 
@@ -695,6 +719,23 @@ def read_cpu_to_numa() -> dict[int, int]:
         if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
             out[int(parts[0])] = int(parts[1])
     return out
+
+
+def log_slot_assignment(log, shot_id: str, slot: "Slot") -> None:
+    """Say which resources a shot actually got.
+
+    A runner logs how the allocation was carved once, at the top. This is the
+    other half: where each shot landed. The two together are the only place
+    the carving can be seen to have been applied. On a GPU run it also answers
+    whether the shots are on different devices or all stacked on one, which
+    the wall-clock does not distinguish when the shots are small.
+    """
+    log.info(
+        "shot %s -> slot %d  nodes=%s cpus=%d gpus=%s %s",
+        shot_id, slot.index, ",".join(slot.nodes), len(slot.cpu_ids),
+        slot.gpu_ids or "-",
+        " ".join(f"{k}={v}" for k, v in sorted(slot.env_overrides.items())),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -724,14 +765,28 @@ class ResourcePool:
         device_kind: DeviceKind = "cpu",
         numa_aware: bool = False,
     ):
-        if gpus_per_shot > 0 and gpus_per_shot > allocation.gpus_per_node:
+        if gpus_per_shot > 0 and allocation.gpus_per_node <= 0:
             raise RuntimeError(
-                f"gpus_per_shot ({gpus_per_shot}) > gpus_per_node "
-                f"({allocation.gpus_per_node})"
-            )
+                f"gpus_per_shot ({gpus_per_shot}) on nodes with no GPU")
 
         # ---- decide single-node vs multi-node carving -----------------
-        if ranks_per_shot <= allocation.ranks_per_node:
+        if gpus_per_shot > allocation.gpus_per_node > 0:
+            # More GPUs than a node has: the shot spans nodes, its GPUs and
+            # ranks split evenly over them (one GPU a node: every multi-GPU
+            # shot).
+            nodes_per_shot, rem = divmod(gpus_per_shot, allocation.gpus_per_node)
+            if rem or ranks_per_shot % nodes_per_shot:
+                raise RuntimeError(
+                    f"a shot of {gpus_per_shot} GPUs and {ranks_per_shot} ranks "
+                    f"does not split evenly over nodes of "
+                    f"{allocation.gpus_per_node} GPUs")
+            ranks_per_node_in_slot = ranks_per_shot // nodes_per_shot
+            if ranks_per_node_in_slot > allocation.ranks_per_node:
+                raise RuntimeError(
+                    f"a shot of {ranks_per_shot} ranks over {nodes_per_shot} "
+                    f"nodes puts {ranks_per_node_in_slot} on each, more than "
+                    f"ranks_per_node ({allocation.ranks_per_node})")
+        elif ranks_per_shot <= allocation.ranks_per_node:
             nodes_per_shot = 1
             ranks_per_node_in_slot = ranks_per_shot
         else:
@@ -743,12 +798,12 @@ class ResourcePool:
                 )
             nodes_per_shot = ranks_per_shot // allocation.ranks_per_node
             ranks_per_node_in_slot = allocation.ranks_per_node
-            if nodes_per_shot > allocation.n_nodes:
-                raise RuntimeError(
-                    f"ranks_per_shot ({ranks_per_shot}) requires "
-                    f"{nodes_per_shot} nodes but allocation has only "
-                    f"{allocation.n_nodes}"
-                )
+        if nodes_per_shot > allocation.n_nodes:
+            raise RuntimeError(
+                f"a shot of {ranks_per_shot} ranks / {gpus_per_shot} GPUs "
+                f"requires {nodes_per_shot} nodes but the allocation has only "
+                f"{allocation.n_nodes}"
+            )
 
         cpus_per_slot_per_node = ranks_per_node_in_slot * max(1, cpus_per_rank)
         cpu_to_numa = read_cpu_to_numa() if numa_aware else {}
@@ -768,6 +823,7 @@ class ResourcePool:
                 cpus_per_slot=cpus_per_slot_per_node,
                 cpu_to_numa=cpu_to_numa,
                 numa_aware=numa_aware,
+                cpu_ids=allocation.cpu_ids,
             )
             spr = allocation.ranks_per_node // ranks_per_shot
             spc = len(cpu_blocks_per_node)
@@ -803,8 +859,26 @@ class ResourcePool:
                     "no multi-node slots fit; check ranks_per_shot vs "
                     "allocation node count"
                 )
+            # Does the slot's share of one node fit on one node? The
+            # single-node branch above gets this from `_build_cpu_blocks`,
+            # which returns nothing when it does not and produces the refusal
+            # beside it. Here the ids were built from the demand alone and
+            # never compared with the supply, so an over-subscribed shot
+            # claimed CPU ids the node does not have -- and the rankfile
+            # writers put them in the file, faithfully.
+            if cpus_per_slot_per_node > allocation.cpus_per_node:
+                raise RuntimeError(
+                    f"no multi-node slots fit: each shot wants "
+                    f"{cpus_per_slot_per_node} CPUs on every one of its "
+                    f"{nodes_per_shot} nodes "
+                    f"({allocation.ranks_per_node} ranks x "
+                    f"{max(1, cpus_per_rank)} cpus_per_rank) and a node has "
+                    f"{allocation.cpus_per_node}"
+                )
             cpu_ids = list(range(cpus_per_slot_per_node))
-            gpu_ids = (list(range(gpus_per_shot)) if gpus_per_shot > 0 else [])
+            # per node: the shot's GPUs there
+            gpu_ids = (list(range(gpus_per_shot // nodes_per_shot))
+                       if gpus_per_shot > 0 else [])
             for s in range(total_slots):
                 slot_nodes = list(
                     allocation.nodes[s * nodes_per_shot:
@@ -855,10 +929,11 @@ class ResourcePool:
                 {cpu_to_numa[c] for c in cpu_ids if c in cpu_to_numa})
         env_overrides: dict[str, str] = {}
         if gpu_ids and gpu_env_key:
-            devs = ",".join(str(g) for g in gpu_ids)
-            env_overrides[gpu_env_key] = devs
-            if device_kind == "hip":
-                env_overrides["HIP_VISIBLE_DEVICES"] = devs
+            # Positions, not devices: scripts/gpu_select.sh turns them into
+            # the node's own GPUs where the rank starts (a site that lists the
+            # job's GPUs by UUID lists different ones on every node).
+            env_overrides["SEMSWS_GPU_INDICES"] = ",".join(str(g) for g in gpu_ids)
+            env_overrides["SEMSWS_GPU_VAR"] = gpu_env_key
         return Slot(
             index=sid,
             nodes=list(nodes),

@@ -1,6 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
-Phase 4 smoke test: Cerjan absorbing boundaries in the coupled facade
-are WIRED UP and reach the per-submesh operators.
+Cerjan absorbing boundaries in the coupled facade reach the per-submesh
+operators.
 
 The coupled-material YAML supports `boundary.absorbing.sides/thickness/alpha`
 and each sub-operator (fluid acoustic / solid elastic) must receive a
@@ -10,17 +11,15 @@ its own submesh. This test exercises the full path and asserts:
 1. Simulation with Cerjan enabled completes without abort and produces
    a finite, non-zero fluid receiver trace.
 2. Cerjan-on and Cerjan-off produce DIFFERENT traces; the sponge is
-   doing something, not silently no-op'ing (which would be the failure
-   mode when the attr/name mapping isn't right, as happened with the
-   default lumped-bdr mesh + name-based sides).
+   doing something (a wrong attr/name mapping would make it a no-op).
 
 The *quantitative* physics of Cerjan absorption (how much reverb is
 actually killed, how flat the transmitted pulse gets) depends heavily
 on sponge thickness vs. wavelength and on α tuning; in this bounded-
 domain test it's too noisy to pin down a stable tolerance. The
-quantitative validation of absorbing behavior moves to the SPECFEM3D
-reference comparison (Phase 5) where both codes share the same geometry
-and source-time function.
+quantitative validation of absorbing behavior is the SPECFEM3D reference
+comparison, where both codes share the same geometry and source-time
+function.
 """
 
 from __future__ import annotations
@@ -32,6 +31,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+
+from mesher_probe import fluid_over_solid
+from conftest import sim_timeout  # noqa: E402
 
 
 TEST_DIR        = Path(__file__).parent
@@ -60,26 +62,8 @@ SPONGE_ALPHA     = 1.0
 
 
 @pytest.fixture(scope="module")
-def probe_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "coupling_probe_facade",   # CMake build dir
-        build_dir / "bin" / "coupling_probe_facade",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"coupling_probe_facade not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
-
-
-@pytest.fixture(scope="module")
-def gmsh_available() -> None:
-    try:
-        import gmsh  # noqa: F401
-    except ImportError:
-        pytest.skip("gmsh python module not installed")
+def probe_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "coupling_probe_facade")
 
 
 def _write_yaml(yaml_path: Path, mesh_name: str, cerjan_on: bool) -> None:
@@ -167,7 +151,7 @@ def _run(exe: Path, yaml_file: Path, np_procs: int, mpi_cmd: str) -> None:
     else:
         cmd = [mpi_cmd, "-np", str(np_procs), str(exe),
                "--config", str(yaml_file), "--dim", "3", "--run"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(600),
                           cwd=yaml_file.parent)
     assert proc.returncode == 0, (
         f"exited {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
@@ -183,25 +167,20 @@ def _load_trace(outdir: Path) -> np.ndarray:
 
 
 @pytest.fixture(scope="module")
-def cerjan_runs(tmp_path_factory, probe_exe, gmsh_available, mpi_cmd, request):
+def cerjan_runs(tmp_path_factory, probe_exe, build_dir, mpi_cmd, request):
     np_procs = int(request.config.getoption("--np"))
     keep = bool(request.config.getoption("--keep-results"))
     work = tmp_path_factory.mktemp("coupling_cerjan")
 
-    mesh_file = work / "probe.msh"
     # --mfem-bdrs required: YAML drives Cerjan through named sides
     # (bottom/front/right/back/left/top) that map to MFEM attributes
     # 1..6 via ParseBoundarySide; the default lumped-sides tagging
     # (11/12/13) would leave the DampingConfig targeting attrs that
     # don't exist on the parent mesh, and Cerjan would silently no-op.
-    subprocess.run(
-        ["python3", str(GENERATE_SCRIPT),
-         "--output", str(mesh_file),
-         "--lx", str(LX), "--ly", str(LY), "--lz", str(LZ),
-         "--nx", "8", "--ny", "4", "--nz-half", "4",
-         "--mfem-bdrs"],
-        check=True, capture_output=True, text=True,
-    )
+    mesh_file = fluid_over_solid(build_dir, work, "cerjan_coupled",
+                            lx=LX, ly=LY, lz=LZ,
+                            nx=8, ny=4,
+                            nz_half=4)
     run_on  = work / "run_on";  run_on.mkdir();  (run_on  / "out").mkdir()
     run_off = work / "run_off"; run_off.mkdir(); (run_off / "out").mkdir()
     (run_on  / "probe.msh").symlink_to(mesh_file)

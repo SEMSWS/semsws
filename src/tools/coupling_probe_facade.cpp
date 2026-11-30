@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file coupling_probe_facade.cpp
  * @brief Phase 1 probe: exercise CoupledSimulationFacade::SetupFromConfig.
@@ -10,6 +11,8 @@
 
 #include "coupling/CoupledSimulationFacade.hpp"
 #include "common/Types.hpp"
+#include "ToolArgs.hpp"
+#include "ToolMain.hpp"
 
 #include <mfem.hpp>
 #include <iostream>
@@ -44,11 +47,23 @@ static int RunProbe(const std::string& yaml_file, bool run_time_loop,
     const auto fmat = sim.FluidMaterial().GetType();
     const auto smat = sim.SolidMaterial().GetType();
 
+    // Comma-separated: a domain may be several attributes. A single-attribute
+    // config still prints one bare integer, which is what the probe's readers
+    // parse.
+    auto join = [](const std::vector<int>& v) {
+        std::string s;
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i) s += ",";
+            s += std::to_string(v[i]);
+        }
+        return s;
+    };
+
     if (Mpi::Root()) {
         std::cout << "DIM=" << Dim << "\n";
         std::cout << "PARENT_NE=" << p_tot << "\n";
-        std::cout << "FLUID_ATTR=" << sim.FluidAttribute() << "\n";
-        std::cout << "SOLID_ATTR=" << sim.SolidAttribute() << "\n";
+        std::cout << "FLUID_ATTR=" << join(sim.FluidAttributes()) << "\n";
+        std::cout << "SOLID_ATTR=" << join(sim.SolidAttributes()) << "\n";
         std::cout << "FLUID_NE=" << f_tot << "\n";
         std::cout << "SOLID_NE=" << s_tot << "\n";
         std::cout << "FLUID_VDIM=" << f_vdim << "\n";
@@ -75,7 +90,7 @@ static int RunProbe(const std::string& yaml_file, bool run_time_loop,
     return 0;
 }
 
-int main(int argc, char* argv[])
+static int Main(int argc, char* argv[])
 {
     Mpi::Init(argc, argv);
     Hypre::Init();
@@ -84,23 +99,24 @@ int main(int argc, char* argv[])
     int dim = 3;
     bool run_loop = false;
     bool enable_coupling = true;
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        if      (a == "--config" && i + 1 < argc) yaml_file = argv[++i];
-        else if (a == "--dim"    && i + 1 < argc) dim       = std::stoi(argv[++i]);
-        else if (a == "--run")                    run_loop  = true;
-        else if (a == "--no-coupling")            enable_coupling = false;
-    }
+    SEM::ToolArgs args("coupling_probe_facade", argc, argv);
+    args.Usage("Usage: coupling_probe_facade --config FILE.yaml "
+               "[--dim 2|3] [--run] [--no-coupling]\n");
+    args.Add({"--config"}, yaml_file);
+    args.Add({"--dim"}, dim);
+    args.Flag({"--run"}, run_loop);
+    args.Flag({"--no-coupling"}, enable_coupling, false);
+    if (!args.Parse()) { return args.ExitCode(); }
     if (yaml_file.empty()) {
-        if (Mpi::Root()) {
-            std::cerr << "Usage: coupling_probe_facade --config FILE.yaml "
-                         "[--dim 2|3] [--run]\n";
-        }
-        return 1;
+        return args.Fail("--config is required");
     }
 
     if (dim == 2) return RunProbe<2>(yaml_file, run_loop, enable_coupling);
     if (dim == 3) return RunProbe<3>(yaml_file, run_loop, enable_coupling);
     if (Mpi::Root()) std::cerr << "Unsupported --dim " << dim << "\n";
     return 1;
+}
+
+int main(int argc, char* argv[]) {
+    return SEM::RunToolMain(argc, argv, Main);
 }

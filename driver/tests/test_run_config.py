@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """RunConfig parsing tests."""
 
 from __future__ import annotations
@@ -25,12 +26,46 @@ def test_minimal_defaults():
     assert rc.env == {}
 
 
-def test_effective_launcher_defaults():
+def _mpi_is(monkeypatch, which: str) -> None:
+    from semsws_driver.runner import launchers
+    monkeypatch.setattr(launchers, "detect_mpi", lambda *a, **k: which)
+
+
+def test_effective_launcher_defaults(monkeypatch):
+    _mpi_is(monkeypatch, "mpirun")
     assert RunConfig.from_dict({"binary": "/x", "scheduler": "local"}).effective_launcher() == "local"
     assert RunConfig.from_dict({"binary": "/x", "scheduler": "slurm"}).effective_launcher() == "srun"
     assert RunConfig.from_dict({"binary": "/x", "scheduler": "pjm"}).effective_launcher() == "pjm"
     assert RunConfig.from_dict({"binary": "/x", "scheduler": "pbs"}).effective_launcher() == "mpirun"
     assert RunConfig.from_dict({"binary": "/x", "scheduler": "lsf"}).effective_launcher() == "mpirun"
+
+
+def test_auto_follows_the_mpi_on_path(monkeypatch):
+    """With Intel MPI on PATH and nothing named, the run uses mpiexec."""
+    _mpi_is(monkeypatch, "mpiexec")
+    for sched in ("local", "pbs", "lsf"):
+        for launcher in (None, "auto"):
+            d = {"binary": "/x", "scheduler": sched}
+            if launcher:
+                d["launcher"] = launcher
+            assert RunConfig.from_dict(d).effective_launcher() == "mpiexec", (sched, launcher)
+    assert RunConfig.from_dict({"binary": "/x", "scheduler": "slurm"}).effective_launcher() == "srun"
+    assert RunConfig.from_dict({"binary": "/x", "scheduler": "pbs",
+                                "launcher": "mpirun"}).effective_launcher() == "mpirun"
+
+
+def test_detect_mpi_reads_the_version_banner(monkeypatch):
+    import subprocess
+    from semsws_driver.runner import launchers
+
+    for banner, want in (("Intel(R) MPI Library for Linux* OS, Version 2021.10", "mpiexec"),
+                         ("mpirun (Open MPI) 4.1.6", "mpirun")):
+        launchers.detect_mpi.cache_clear()
+        monkeypatch.setattr(launchers.shutil, "which", lambda name: "/x/mpirun")
+        monkeypatch.setattr(launchers.subprocess, "run",
+                            lambda *a, **k: subprocess.CompletedProcess(a, 0, banner, ""))
+        assert launchers.detect_mpi() == want
+    launchers.detect_mpi.cache_clear()
 
 
 def test_explicit_launcher_wins():
@@ -103,7 +138,8 @@ def test_manual_scheduler_requires_overrides():
         RunConfig.from_dict({"binary": "/x", "scheduler": "manual"})
 
 
-def test_manual_scheduler_full():
+def test_manual_scheduler_full(monkeypatch):
+    _mpi_is(monkeypatch, "mpirun")
     rc = RunConfig.from_dict({
         "binary": "/x",
         "scheduler": "manual",
@@ -116,7 +152,7 @@ def test_manual_scheduler_full():
     assert rc.nodes == ["cn1", "cn2", "cn3", "cn4"]
     assert rc.ranks_per_node == 128
     assert rc.cpus_per_node == 128
-    # manual defaults its launcher to mpirun (typical inside-allocation launch)
+    # manual follows the MPI on PATH, pinned to Open MPI above
     assert rc.effective_launcher() == "mpirun"
 
 
@@ -171,3 +207,52 @@ def test_yaml_list_nodes_dedupes_preserving_order():
         "ranks_per_node": 4, "cpus_per_node": 4,
     })
     assert rc.nodes == ["cn1", "cn2", "cn3"]
+
+
+def test_the_configured_launcher_is_the_one_that_launches():
+    """`run.launcher` was validated and then read by nothing on this path.
+
+    The launcher was chosen from the scheduler alone, so `MpiexecLauncher` --
+    the only Intel-MPI pinning path, through `I_MPI_PIN_PROCESSOR_LIST` -- could
+    not be constructed at all, and a PBS site asking for mpiexec got an Open MPI
+    rankfile and `mpirun` while the log said `pbs/mpiexec`.
+    """
+    from semsws_driver.runner.launchers import (
+        MpiexecLauncher, OpenMPILauncher, PjmLauncher, SlurmLauncher,
+        launcher_for,
+    )
+
+    assert isinstance(launcher_for("pbs", "mpiexec"), MpiexecLauncher)
+    assert isinstance(launcher_for("slurm", "mpirun"), OpenMPILauncher)
+    assert isinstance(launcher_for("local", "srun"), SlurmLauncher)
+    assert isinstance(launcher_for("lsf", "pjm"), PjmLauncher)
+
+    # Nothing asked for: the scheduler's own launcher, else the MPI on PATH.
+    assert isinstance(launcher_for("local"), (OpenMPILauncher, MpiexecLauncher))
+    assert isinstance(launcher_for("slurm"), SlurmLauncher)
+
+    import pytest as _pytest
+    with _pytest.raises(ValueError, match="unknown launcher"):
+        launcher_for("local", "aprun")
+
+
+def test_the_runner_is_built_with_the_configured_launcher():
+    from semsws_driver.core.run_config import RunConfig
+    from semsws_driver.runner.factory import make_runner
+
+    rc = RunConfig.from_dict({"binary": "/bin/true", "scheduler": "local",
+                              "launcher": "mpiexec", "ranks_per_shot": 2})
+    assert make_runner(rc).launcher == "mpiexec"
+
+
+def test_run_bind_defaults_to_cores_and_takes_none():
+    from semsws_driver.core.run_config import RunConfig
+    assert RunConfig.from_dict({"binary": "/bin/true"}).bind == "cores"
+    assert RunConfig.from_dict({"binary": "/bin/true", "bind": "none"}).bind == "none"
+
+
+def test_run_bind_refuses_anything_else():
+    import pytest
+    from semsws_driver.core.run_config import RunConfig
+    with pytest.raises(ValueError, match="run.bind"):
+        RunConfig.from_dict({"binary": "/bin/true", "bind": "socket"})

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Generate a 2D GMSH mesh with TWO disjoint fluid inclusions embedded in a
 solid host. Exercises the multi-component topology that MFEM's

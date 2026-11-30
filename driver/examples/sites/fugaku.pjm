@@ -1,0 +1,16 @@
+#!/bin/bash
+#PJM -L "node=2"
+#PJM -L "elapse=00:20:00"
+#PJM --mpi "max-proc-per-node=48"
+#PJM -g YOUR_GROUP
+#PJM -j
+# Fugaku / ES (PJM, Fujitsu MPI): 4 shots x 24 ranks at once on two nodes.
+cat > doctor_run.yaml <<YAML
+run:
+  binary: semsws
+  scheduler: pjm
+  ranks_per_shot: 24
+  shots_per_job: 4
+  device_kind: cpu
+YAML
+semsws-driver doctor --config doctor_run.yaml --workdir doctor_pjm --probe --bench

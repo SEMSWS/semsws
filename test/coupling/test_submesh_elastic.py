@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 ParSubMesh elastic regression: with --no-coupling + source + receiver both
 inside the SOLID submesh, the recorded solid DISP-z trace must show the
@@ -15,8 +16,7 @@ full-ParMesh pure-solid test stays green.
 
 Catch: this test is tighter than test_coupling_cross_domain.py's
 "peak > 1.0" amplitude gate. We check the arrival TIME of the direct P wave
-to within a small fraction of a Ricker period — enough to catch the
-80 ms error mode we saw in the SPECFEM3D benchmark.
+to within a small fraction of a Ricker period.
 """
 
 from __future__ import annotations
@@ -30,32 +30,17 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from mesher_probe import fluid_over_solid
+from conftest import sim_timeout  # noqa: E402
+
 
 TEST_DIR = Path(__file__).parent
 GENERATE_SCRIPT = TEST_DIR / "generate_probe_mesh.py"
 
 
 @pytest.fixture(scope="module")
-def probe_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "coupling_probe_facade",   # CMake build dir
-        build_dir / "bin" / "coupling_probe_facade",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"coupling_probe_facade not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
-
-
-@pytest.fixture(scope="module")
-def gmsh_available() -> None:
-    try:
-        import gmsh  # noqa: F401
-    except ImportError:
-        pytest.skip("gmsh python module not installed")
+def probe_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "coupling_probe_facade")
 
 
 # Geometry: a tall parent cuboid split fluid-bottom / solid-top. Source
@@ -101,22 +86,17 @@ def _expected_direct_arrival() -> float:
 
 
 @pytest.fixture(scope="module")
-def workspace(tmp_path_factory, gmsh_available, request) -> tuple[Path, Path, Path]:
+def workspace(tmp_path_factory, build_dir, request) -> tuple[Path, Path, Path]:
     keep = bool(request.config.getoption("--keep-results"))
     work = tmp_path_factory.mktemp("submesh_elastic")
-    mesh_file = work / "probe.msh"
     # Element size 100 m in every direction (nx=4, ny=2, nz_half=4 on a
     # 400×200×800 parent). At order 4 that's 5 GLL / side / direction,
     # giving lambda_P at f_max = 2.8·5 = 14 Hz of 3000/14 ≈ 214 m with
     # ~10 GLL / wavelength in the solid. Plenty for arrival-time checks.
-    subprocess.run(
-        ["python3", str(GENERATE_SCRIPT),
-         "--output", str(mesh_file),
-         "--lx", str(LX), "--ly", str(LY), "--lz", str(LZ),
-         "--nx", "4", "--ny", "2", "--nz-half", "4",
-         "--mfem-bdrs"],
-        check=True, capture_output=True, text=True,
-    )
+    mesh_file = fluid_over_solid(build_dir, work, "submesh_elastic",
+                            lx=LX, ly=LY, lz=LZ,
+                            nx=4, ny=2,
+                            nz_half=4)
 
     yaml_text = textwrap.dedent(f"""\
         name: "ParSubMesh elastic regression (--no-coupling, solid-only source/recv)"
@@ -160,7 +140,6 @@ def workspace(tmp_path_factory, gmsh_available, request) -> tuple[Path, Path, Pa
               name: "solid-cmt"
               type: "moment_tensor"
               location: [{SOURCE_XYZ[0]}, {SOURCE_XYZ[1]}, {SOURCE_XYZ[2]}]
-              direction: [0.0, 0.0, 1.0]
               moment_tensor:
                 Mxx: {MOMENT_AMP}
                 Myy: {MOMENT_AMP}
@@ -182,7 +161,6 @@ def workspace(tmp_path_factory, gmsh_available, request) -> tuple[Path, Path, Pa
           list:
             - name: "R01"
               location: [{RECV_XYZ[0]}, {RECV_XYZ[1]}, {RECV_XYZ[2]}]
-              type: [DISP]
         device:
           type: cpu
     """)
@@ -241,7 +219,7 @@ def test_solid_submesh_direct_p_arrival_time(
                "--config", str(yaml_file), "--dim", "3",
                "--run", "--no-coupling"]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(600),
                           cwd=yaml_file.parent)
     assert proc.returncode == 0, (
         f"exited {proc.returncode}\nstdout:\n{proc.stdout}"

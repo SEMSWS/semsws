@@ -1,0 +1,41 @@
+name: A chunk over Japan, with an absorbing boundary -- the mesh
+
+simulation:
+  order: 4
+
+mesh:
+  type: cubed_sphere
+  # The 1D model the mesh is cut against, and the direction a station's
+  # latitude and longitude point in. Its depth is measured from the mesh's
+  # own free surface, not from this model's surface radius -- with relief
+  # the two differ by the relief. Read by the mesher and by the run alike.
+  model: prem
+  # No default: a mesh file does not record whether it was stretched onto
+  # the spheroid, and a wrong guess puts every station up to 14 km from
+  # where it belongs.
+  ellipticity: false
+  file: 1_chunk.mesh
+  max_freq: 0.05
+  ppw: 5.0
+  cubed_sphere:
+    domain: chunk
+    latitude: 40.0
+    longitude: 141.0
+    # The axis `width_along` and `n_along` refer to. Turning it points the
+    # chunk down a trench or along a great-circle path without renaming
+    # anything.
+    azimuth: 20.0
+    width_along: 30.0
+    width_across: 14.0
+    # A wave arriving at the far edge turns at roughly 25 km per degree of
+    # width, so 30 degrees wants about 750 km to keep the arrival it was built
+    # for.
+    depth: 800000.0
+    # Zero lets the doubling solver choose the counts from the model, which
+    # is what resolves it. Give a number instead and the plan says how far
+    # short it falls -- at 32 here the model asks for 53 and half the radial
+    # range is under-resolved by a factor of 1.63. Giving one of the two lets
+    # the other follow from the width ratio, so the elements come out square
+    # rather than 2.5 times longer one way.
+    n_along: 0
+    geometry_order: 2

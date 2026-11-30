@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file MaterialBase.hpp
  * @brief Abstract base class for all material types
@@ -7,17 +8,26 @@
  * - MemoryUsage(): Memory footprint in bytes
  * - HasAttenuation(): Whether Q factors are available
  * - GetDomainType(): Solid or Fluid domain
+ *
+ * MaterialBaseT<Dim> adds what every medium of one dimension has.
  */
 
 #ifndef SEM_MATERIAL_BASE_HPP
 #define SEM_MATERIAL_BASE_HPP
 
 #include "common/Types.hpp"
+#include "material/MaterialField.hpp"
 #include <mfem.hpp>
 
 namespace SEM {
 
 using mfem::real_t;
+
+/// What a run reads of its material after setup: nothing but its velocity
+/// ranges and its representative Q for a forward run; for one that forms
+/// gradients or a Born run, also what the kernels' chain rule and the
+/// perturbation of the operator take.
+enum class MaterialUse { Forward, Gradient };
 
 /**
  * @class MaterialBase
@@ -89,11 +99,11 @@ public:
     /// - Acoustic: max(Vp) within element e
     virtual real_t GetElementMaxVelocity(int e) const = 0;
 
-    /// Apply attenuation correction to moduli (convert to unrelaxed values).
-    /// No-op when attenuation is disabled. Concrete materials override this
-    /// to compute unrelaxed kappa (acoustic) or unrelaxed kappa/mu (elastic)
-    /// using their stored Q fields and SLS parameters.
-    virtual void ApplyAttenuationCorrection() {}
+    /// Let go of what the run no longer reads, once its operator is built and
+    /// its material output is written: the operator holds the moduli it needs
+    /// itself. What @a use still reads stays; anything else refuses to be read
+    /// from then on.
+    virtual void ReleaseAfterSetup(MaterialUse /*use*/) {}
 
     // Note: stiffness integrator construction is handled by the free-function
     // factories in integ/StiffnessIntegratorFactory.hpp. MaterialBase does not
@@ -102,6 +112,46 @@ public:
 
 protected:
     MaterialBase() = default;
+};
+
+/**
+ * @class MaterialBaseT
+ * @brief A material on the GLL points of a 2D or 3D mesh: the bulk modulus and
+ *        its attenuation, which a fluid and a solid both have.
+ */
+template <int Dim>
+class MaterialBaseT : public MaterialBase {
+public:
+    static constexpr int kDim = Dim;
+    using Field = MaterialFieldT<Dim>;
+
+    /// Bulk modulus (kappa)
+    virtual const Field& Kappa() const = 0;
+    virtual Field& Kappa() = 0;
+
+    /// Q factor for bulk modulus (requires HasAttenuation() == true)
+    virtual const Field& Qkappa() const = 0;
+    virtual Field& Qkappa() = 0;
+
+    /// Per-GLL unrelaxed correction c = M_u / M_user, or nullptr when the
+    /// material does not attenuate. Anything that reports a *velocity* has to
+    /// divide it out: the stored moduli are unrelaxed, so sqrt(M/rho) is the
+    /// omega -> infinity velocity, not the phase velocity at f0 that the user
+    /// supplied. They coincide exactly when c = 1, i.e. without attenuation.
+    virtual const Field* UnrelaxedCorrectionKappa() const = 0;
+
+    /// GLL points per direction
+    int NumGLLx() const { return ngll_; }
+    int NumElements() const override { return ne_; }
+
+protected:
+    MaterialBaseT(int ne, int ngll) : ne_(ne), ngll_(ngll) {}
+
+    /// Entry of element @a e's first point in a field
+    int ElementBegin(int e) const { return e * (Dim == 2 ? ngll_ * ngll_ : ngll_ * ngll_ * ngll_); }
+
+    int ne_;
+    int ngll_;
 };
 
 }  // namespace SEM

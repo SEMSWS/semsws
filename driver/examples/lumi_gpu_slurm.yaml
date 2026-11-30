@@ -8,10 +8,9 @@ simulation:
   dimension: 3
   order: 4
   mode: forward
-  time:
-    steps: 4000
-    dt: 0.001
-    cfl_factor: 0.5
+  steps: 4000
+  dt: 0.001
+  cfl_factor: 0.5
   log_interval: 500
 mesh:
   type: external
@@ -30,7 +29,7 @@ material:
   vs: 1700.0
   rho: 2200.0
 device:
-  type: gpu
+  type: hip
 boundary:
   absorbing:
     sides:
@@ -55,7 +54,7 @@ run:
   shots_per_job: 4
   binding:
     extra_launcher_args:
-      slurm:
+      srun:
       - --cpu-bind=cores
       - --mem-bind=local
       - --hint=nomultithread

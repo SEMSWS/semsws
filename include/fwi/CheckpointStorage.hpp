@@ -1,13 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file CheckpointStorage.hpp
- * @brief Checkpoint storage for Revolve-based adjoint computation
+ * @brief Checkpoint storage for the adjoint's forward states
  *
  * Stores simulation state (u, v, a + optional attenuation memory variables)
  * for forward replay during adjoint time stepping.
  *
- * Two storage backends:
- *   - InMemoryStorage: In-memory (host RAM or device VRAM) — fast, limited by RAM
- *   - DiskStorage: On-disk — slow, unlimited capacity (future)
+ * One storage backend: `InMemoryStorage`, holding the slots as MFEM Vectors,
+ * either where the run's device policy puts them (`checkpoints.device: auto`)
+ * or in host memory, pinned on a GPU run (`checkpoints.device: host`), which
+ * takes them out of the device's memory altogether. There is no disk
+ * storage; `inversion.checkpoints.storage: disk` is refused.
  */
 
 #ifndef SEM_CHECKPOINT_STORAGE_HPP
@@ -66,9 +69,6 @@ public:
     virtual void Load(int slot, Vector& u, Vector& v, Vector& a,
                       Vector& attenuation_state, int& step) = 0;
 
-    /// Number of available slots
-    virtual int NumSlots() const = 0;
-
     /// Check if a slot contains valid data
     virtual bool IsValid(int slot) const = 0;
 
@@ -79,16 +79,21 @@ public:
 /**
  * @brief In-memory checkpoint storage
  *
- * Pre-allocates all slots at construction time.
- * Data placement (host RAM vs device VRAM) follows MFEM Vector semantics.
+ * Holds num_slots slots, each sized on its first Save. By default the slots
+ * live where the run's vectors do (MFEM Vector semantics); with on_host, in
+ * host memory (pinned on a CUDA/HIP run).
  */
 class InMemoryStorage : public CheckpointStorage {
 public:
     /**
      * @brief Construct with given number of slots
      * @param num_slots Number of checkpoint slots to allocate
+     * @param on_host   Keep the slots in host memory (pinned when a device
+     *                  backend is on) instead of where the run's vectors are.
+     *                  A save copies the state down and a load copies it back,
+     *                  bit for bit; nothing else changes.
      */
-    explicit InMemoryStorage(int num_slots);
+    explicit InMemoryStorage(int num_slots, bool on_host = false);
 
     void Save(int slot, const Vector& u, const Vector& v,
               const Vector& a, const Vector& attenuation_state,
@@ -97,12 +102,12 @@ public:
     void Load(int slot, Vector& u, Vector& v, Vector& a,
               Vector& attenuation_state, int& step) override;
 
-    int NumSlots() const override { return static_cast<int>(slots_.size()); }
     bool IsValid(int slot) const override;
     size_t MemoryUsage() const override;
 
 private:
     std::vector<Checkpoint> slots_;
+    bool on_host_ = false;
 };
 
 }  // namespace SEM

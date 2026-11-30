@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 if(NOT MFEM_DIR)
     message(FATAL_ERROR "FindMFEMFromMakeConfig: MFEM_DIR is not set")
 endif()
@@ -63,8 +64,17 @@ if(NOT MFEM_USE_SINGLE AND NOT MFEM_USE_DOUBLE)
     set(MFEM_USE_DOUBLE TRUE)
 endif()
 
-if(MFEM_VERSION_INT MATCHES "^([0-9]+)0?([0-9])0?([0-9])$")
-    set(MFEM_VERSION "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}")
+# config.mk states the version as major*10000 + minor*100 + patch, so it is
+# taken apart by arithmetic. A regex over the digits reads 40900 as 40.9.0 --
+# the leading group is greedy and there is nothing in the pattern to stop it --
+# and 40.9.0 passes a `VERSION_LESS 4.9.1` guard, which is how an MFEM 4.9.0
+# got through the check that exists to reject it and failed later on a missing
+# BBoxTensorGridMap.
+if(MFEM_VERSION_INT MATCHES "^[0-9]+$")
+    math(EXPR _mfem_major "${MFEM_VERSION_INT} / 10000")
+    math(EXPR _mfem_minor "(${MFEM_VERSION_INT} / 100) % 100")
+    math(EXPR _mfem_patch "${MFEM_VERSION_INT} % 100")
+    set(MFEM_VERSION "${_mfem_major}.${_mfem_minor}.${_mfem_patch}")
 else()
     set(MFEM_VERSION "${MFEM_VERSION_INT}")
 endif()
@@ -88,13 +98,29 @@ if(NOT MFEM_LIBRARY)
 endif()
 
 if(NOT TARGET mfem)
-    add_library(mfem INTERFACE IMPORTED)
+    # GLOBAL: an imported target is otherwise visible only in the directory
+    # that created it, and MFEM is found in src/ while mesher/ links it too.
+    # Without this the mesher compiles against MFEM's own headers but not the
+    # TPL includes attached below, and fails on HYPRE_utilities.h.
+    add_library(mfem INTERFACE IMPORTED GLOBAL)
 endif()
 set_target_properties(mfem PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES "${MFEM_INCLUDE_DIRS}"
 )
 target_link_libraries(mfem INTERFACE "${MFEM_LIBRARY}")
 if(MFEM_EXT_LIBS_EXPANDED)
+    # A CUDA-built MFEM writes its rpaths in nvcc's spelling,
+    # `-Xlinker=-rpath,DIR`, and nothing here links with nvcc. That is not an
+    # oversight to correct by moving targets onto nvcc: CMake links a CUDA
+    # executable with the host compiler by design -- the log reads "Linking
+    # CUDA executable" and the command is g++, with the CUDA library paths
+    # appended. So the flag reaches g++ whatever the target's linker language
+    # is, and g++ stops at
+    #   unrecognized command line option '-Xlinker=-rpath,...'
+    # `-Wl,` says the same thing to the linker and every compiler here takes
+    # it. Rewrite as the flags are read.
+    string(REPLACE "-Xlinker=" "-Wl," MFEM_EXT_LIBS_EXPANDED
+           "${MFEM_EXT_LIBS_EXPANDED}")
     # GNU ld is single-pass: EXT_LIBS (-lz, -lhypre, ...) must come AFTER
     # libmfem.a, so push via target_link_libraries (not target_link_options).
     separate_arguments(_mfem_ext_libs UNIX_COMMAND "${MFEM_EXT_LIBS_EXPANDED}")

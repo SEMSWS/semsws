@@ -1,15 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file ForwardSimulation.cpp
  * @brief Implementation of ForwardSimulation class
  */
 
 #include "simulation/ForwardSimulation.hpp"
-#include "config/ConfigLoaders.hpp"
-#include "srcrecv/HDF5SourceReceiverWriter.hpp"
+#include "simulation/SimulationIO.hpp"
 #include "util/Profiler.hpp"
 #include <iostream>
-#include <iomanip>
-#include <fstream>
 
 namespace SEM {
 
@@ -19,26 +17,15 @@ namespace SEM {
 
 template<int Dim>
 ForwardSimulation<Dim>::ForwardSimulation(MPI_Comm comm)
-    : SimulationFacade<Dim>(comm) {}
+    : SimulationFacade<Dim>(comm) {
+    // The old member defaults were enabled-at-100-steps with no log file, and
+    // a caller that never reaches EnableProgressOutput still got that.
+    progress_.Configure(100, "", "", this->Comm(), this->IsRoot());
+}
 
 // =============================================================================
 // Fluent Configuration
 // =============================================================================
-
-template<int Dim>
-ForwardSimulation<Dim>& ForwardSimulation<Dim>::SetWavefieldWriter(
-    std::unique_ptr<WavefieldWriter> writer) {
-    wavefield_writers_.clear();
-    wavefield_writers_.push_back(std::move(writer));
-    return *this;
-}
-
-template<int Dim>
-ForwardSimulation<Dim>& ForwardSimulation<Dim>::AddWavefieldWriter(
-    std::unique_ptr<WavefieldWriter> writer) {
-    wavefield_writers_.push_back(std::move(writer));
-    return *this;
-}
 
 template<int Dim>
 ForwardSimulation<Dim>& ForwardSimulation<Dim>::SetWavefieldWriters(
@@ -49,19 +36,12 @@ ForwardSimulation<Dim>& ForwardSimulation<Dim>::SetWavefieldWriters(
 
 template<int Dim>
 ForwardSimulation<Dim>& ForwardSimulation<Dim>::EnableProgressOutput(int interval) {
-    progress_enabled_ = (interval > 0);
-    progress_interval_ = interval;
+    const std::string outdir = this->OutputDir();
+    const std::string log_file =
+        (interval > 0 && !outdir.empty()) ? outdir + "/log.txt" : std::string{};
 
-    // Set up log file in output directory
-    std::string outdir = this->OutputDir();
-    if (!outdir.empty() && progress_enabled_) {
-        log_file_ = outdir + "/log.txt";
-        // Create/truncate log file (rank 0 only)
-        if (this->IsRoot()) {
-            std::ofstream ofs(log_file_, std::ios::trunc);
-        }
-    }
-
+    // Configure truncates the file itself, on rank 0 only.
+    progress_.Configure(interval, log_file, "", this->Comm(), this->IsRoot());
     return *this;
 }
 
@@ -83,46 +63,33 @@ void ForwardSimulation<Dim>::Run() {
         writer->Init(this->Mesh(), this->NumSteps(), this->Comm());
     }
 
-    double wall_start = MPI_Wtime();
+    // The rate is measured from here, not from EnableProgressOutput, so it
+    // reports the time loop rather than the time loop plus the setup.
+    progress_.ResetClock();
 
     // Time stepping loop
     while (this->Step()) {
         const SimulationState& current_state = this->State();
         int step = current_state.step;
 
-        // Default progress output with min/max (all ranks participate in MPI collective)
-        if (progress_enabled_ && progress_interval_ > 0 && step % progress_interval_ == 0) {
-            // MPI collective: all ranks compute local min/max then reduce
-            real_t u_min = this->Displacement().Min();
-            real_t u_max = this->Displacement().Max();
-            real_t u_min_global, u_max_global;
-            MPI_Allreduce(&u_min, &u_min_global, 1, HYPRE_MPI_REAL, MPI_MIN, this->Comm());
-            MPI_Allreduce(&u_max, &u_max_global, 1, HYPRE_MPI_REAL, MPI_MAX, this->Comm());
+        // Per-step progress. Collective on every rank: Tick reduces the
+        // local min/max before rank 0 prints. Gated on `Due`, not `Enabled`:
+        // the min/max arguments are evaluated whether or not Tick keeps them,
+        // and on a device each is a reduction that synchronises. `step` is the
+        // same on every rank, so the reduction inside stays collective.
+        //
+        // Both read the state in SI. A scaled run converts it in place and
+        // back, which is exact: the units are powers of two.
+        bool due = progress_.Due(step);
+        for (auto& writer : wavefield_writers_) {
+            due = due || writer->ShouldWrite(step);
+        }
+        if (due) { this->ConvertState(true); }
 
-            if (this->IsRoot()) {
-                double elapsed = MPI_Wtime() - wall_start;
-                double rate = (elapsed > 0) ? step / elapsed : 0.0;
-
-                std::ostringstream line;
-                line << "  Step " << std::setw(6) << step
-                     << "/" << std::setw(6) << this->NumSteps()
-                     << " | t=" << std::scientific << std::setprecision(3)
-                     << current_state.time << " s"
-                     << " | u=[" << std::setprecision(2)
-                     << u_min_global << ", " << u_max_global << "]"
-                     << std::fixed << std::setprecision(1)
-                     << " | " << rate << " steps/s";
-
-                std::cout << line.str() << std::endl;
-
-                // Append to log file
-                if (!log_file_.empty()) {
-                    std::ofstream ofs(log_file_, std::ios::app);
-                    if (ofs.is_open()) {
-                        ofs << line.str() << "\n";
-                    }
-                }
-            }
+        if (progress_.Due(step)) {
+            progress_.Tick(step, this->NumSteps(), current_state.time,
+                           this->Displacement().Min(),
+                           this->Displacement().Max());
         }
 
         // Wavefield output at specified intervals.
@@ -137,9 +104,12 @@ void ForwardSimulation<Dim>::Run() {
                               wf_id);
             }
         }
+
+        if (due) { this->ConvertState(false); }
     }
 
-    // Final wavefield output
+    // Final wavefield output, in SI; the loop is over, so it stays there.
+    this->ConvertState(true);
     const SimulationState& final_state = this->State();
     const int wf_id_final = this->config_->GetSourceShotId();
     for (auto& writer : wavefield_writers_) {
@@ -157,33 +127,14 @@ void ForwardSimulation<Dim>::Run() {
         writer->Finalize();
     }
 
-    // Save receivers. Filename suffix uses the input shot_id (from
-    // sources.shot_id, default 0) so multi-shot pipelines produce
-    // distinct files even with all sources globally numbered as id=1.
-    // Internal /shots/<NNNN>/ also uses shot_id (set via SetShotId).
-    // Embed /shots/<NNNN>/sources/ into the HDF5 output so the file is
-    // self-roundtrip — its source metadata can be re-read via the
-    // HDF5 input path.
-    if (this->receivers_ && this->sources_ && this->sources_->NumSources() > 0) {
-        const int shot_id = this->config_->GetSourceShotId();
-        this->receivers_->SetShotId(shot_id);
-
-        // Build source descriptors from the live YAML/HDF5 config; STF
-        // samples come from SourceTimeFunction::FromConfig (deterministic).
-        std::vector<HDF5SourceWriteEntry> src_entries;
-        if constexpr (Dim == 2) {
-            auto cfg = LoadSourceConfig2D(*this->config_);
-            src_entries = BuildSourceWriteEntries(
-                cfg, this->NumSteps(), this->Dt());
-        } else {
-            auto cfg = LoadSourceConfig3D(*this->config_);
-            src_entries = BuildSourceWriteEntries(
-                cfg, this->NumSteps(), this->Dt());
-        }
-        this->receivers_->SetOutputSourceContext(std::move(src_entries));
-
-        this->receivers_->Save(shot_id, this->T0(),
-                               &this->sources_->GetSource(0)->Position());
+    // Save receivers under the shot's name (sources.shot_id, default 0), so
+    // multi-shot pipelines produce distinct files even with every source
+    // numbered id=1, with the shot's sources embedded so the file reads back
+    // as an input. The coupled run names its output through the same call.
+    if (this->fwd_.receivers) {
+        SaveShotReceivers<Dim>(*this->fwd_.receivers, *this->config_,
+                               this->NumSteps(), this->Dt(), this->T0(),
+                               this->fwd_.sources.get());
     }
 
     // Record memory usage after simulation completes

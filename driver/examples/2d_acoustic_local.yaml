@@ -4,10 +4,9 @@ simulation:
   dimension: 2
   order: 4
   mode: forward
-  time:
-    steps: 200
-    dt: 5e-4
-    cfl_factor: 0.5
+  steps: 200
+  dt: 5e-4
+  cfl_factor: 0.5
   log_interval: 200
 mesh:
   type: internal

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file Profiler.hpp
  * @brief Lightweight profiling infrastructure for SEMSWS
@@ -298,15 +299,21 @@ private:
  * @brief Profile a CPU region (no GPU sync)
  * Usage: PROFILE_REGION("RegionName");
  */
+// Two levels, so that __LINE__ is expanded before it is pasted: pasted
+// directly, every region was named _sem_prof___LINE__, and two in one scope
+// did not compile.
+#define SEM_PROF_CAT2(a, b) a##b
+#define SEM_PROF_CAT(a, b) SEM_PROF_CAT2(a, b)
+
 #define PROFILE_REGION(name) \
-    SEM::Profiler::ScopedRegion _sem_prof_##__LINE__(name, false)
+    SEM::Profiler::ScopedRegion SEM_PROF_CAT(_sem_prof_, __LINE__)(name, false)
 
 /**
  * @brief Profile a GPU region (with device sync for accurate timing)
  * Usage: PROFILE_REGION_GPU("GPUKernelName");
  */
 #define PROFILE_REGION_GPU(name) \
-    SEM::Profiler::ScopedRegion _sem_prof_##__LINE__(name, true)
+    SEM::Profiler::ScopedRegion SEM_PROF_CAT(_sem_prof_, __LINE__)(name, true)
 
 #else  // SEM_ENABLE_PROFILING not defined
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fujitsu MPI mpiexec launcher (PJM scheduler: Fugaku / ES4).
 
 Inter-shot pinning is done with per-shot `vcoordfile` (Fujitsu MPI's
@@ -18,23 +19,16 @@ from pathlib import Path
 
 from ..binding import BindingPolicy
 from ..resources import Slot
-from .base import LaunchCommand, merge_env, write_fujitsu_vcoordfile
+from .base import LaunchCommand, ShotFromPrefix, gpu_select, merge_env, write_fujitsu_vcoordfile
 
 
 @dataclass
-class PjmLauncher:
+class PjmLauncher(ShotFromPrefix):
     name: str = "pjm"
 
-    def build(
-        self,
-        *,
-        slot: Slot,
-        policy: BindingPolicy,
-        binary: str,
-        config_path: str,
-        cpus_per_rank: int,
-    ) -> LaunchCommand:
-        vcoord = Path(config_path).parent / "vcoord.txt"
+    def prefix(self, *, slot: Slot, policy: BindingPolicy, cpus_per_rank: int,
+               workdir: Path) -> LaunchCommand:
+        vcoord = Path(workdir) / "vcoord.txt"
         ntasks = write_fujitsu_vcoordfile(vcoord, slot, cpus_per_rank)
         argv: list[str] = [
             "mpiexec",
@@ -46,9 +40,5 @@ class PjmLauncher:
         env = merge_env(slot, policy)
         for k, v in sorted(env.items()):
             argv += ["-x", f"{k}={v}"]
-
-        if policy.rank_wrapper:
-            argv += list(policy.rank_wrapper)
-        argv += [binary, "-config", config_path]
-
+        argv += gpu_select(env)
         return LaunchCommand(argv=argv, env=env, scheduler="pjm")

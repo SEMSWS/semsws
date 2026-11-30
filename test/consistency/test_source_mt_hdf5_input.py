@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 HDF5 moment-tensor source-input consistency test (Stage 4).
 
@@ -32,6 +33,8 @@ TEST_ROOT = Path(__file__).parent.parent
 SCRIPTS_DIR = TEST_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 from compare_waveforms import read_sem_ascii  # noqa: E402
+sys.path.insert(0, str(TEST_ROOT))
+from conftest import make_observation, sim_timeout  # noqa: E402
 
 CASES = [
     # (case_id, base_config, mt_components_override)
@@ -73,46 +76,29 @@ def _ricker_samples(nt: int, dt: float, f0: float, t0: float,
 
 def _write_hdf5_mt_source(path: Path, src_def: dict, samples: np.ndarray,
                           mt_components: dict, space_dim: int, dt: float,
-                          n_samples: int, shot_id: int = 0) -> None:
-    """Write a v2.0 HDF5 file with one moment_tensor source under
-    /shots/<shot_id>/sources/S0001/, plus scalar /stf."""
-    import h5py
-    canonical_3d = ["Mxx", "Myy", "Mzz", "Mxy", "Mxz", "Myz"]
-    canonical_2d = ["Mxx", "Myy", "Mxy"]
-    canonical = canonical_3d if space_dim == 3 else canonical_2d
-    mt_values = np.asarray([float(mt_components.get(k, 0.0)) for k in canonical],
-                           dtype=np.float64)
-
-    with h5py.File(path, "w") as f:
-        f.attrs["format_version"] = "2.0"
-        f.attrs["dt"] = float(dt)
-        f.attrs["t0"] = 0.0
-        f.attrs["n_samples"] = np.int64(n_samples)
-        f.attrs["space_dim"] = np.int32(space_dim)
-        f.attrs["coord_system"] = "cartesian"
-        f.attrs["units"] = "SI"
-
-        gshot = f.create_group(f"shots/{shot_id:04d}")
-        gshot.attrs["shot_id"] = np.int32(shot_id)
-        gsrc = gshot.create_group("sources")
-        s = gsrc.create_group("S0001")
-        s.attrs["id"] = np.int32(1)
-        s.attrs["label"] = src_def.get("name", "")
-        s.attrs["type"] = "moment_tensor"
-        s.attrs["position"] = np.asarray(
-            src_def["location"][:space_dim], dtype=np.float64)
-
-        ds = s.create_dataset("moment_tensor", data=mt_values)
-        # Variable-length string array for component_order.
-        str_dt = h5py.string_dtype(encoding="utf-8")
-        ds.attrs["component_order"] = np.asarray(canonical, dtype=str_dt)
-        ds.attrs["coord_system"] = "xyz"
-
-        s.create_dataset("stf", data=samples.astype(np.float64))
+                          n_samples: int, shot_id: int = 0, *, executable: Path,
+                          config: Path) -> None:
+    """An observation file with one moment_tensor source, its tensor in the
+    mesh's x/y/z and its scalar time function."""
+    from semsws_driver.io.observation import Observation, Source
+    canonical = (["Mxx", "Myy", "Mzz", "Mxy", "Mxz", "Myz"] if space_dim == 3
+                 else ["Mxx", "Myy", "Mxy"])
+    m = [float(mt_components.get(k, 0.0)) for k in canonical]
+    obs = Observation(dt=dt, n_samples=n_samples, space_dim=space_dim)
+    obs.add_shot(shot_id, [Source.moment_tensor(tuple(src_def["location"][:space_dim]),
+                                                np.asarray(samples, float), m=m)])
+    make_observation(executable, config, obs, path)
 
 
 def _run(executable: Path, np_procs: int, config: Path,
-         mpi_cmd: str, cwd: Path, timeout: int = 600) -> tuple[bool, str]:
+         mpi_cmd: str, cwd: Path, timeout: int | None = None) -> tuple[bool, str]:
+    # The cap belongs with all the others. Sitting in a default argument
+    # it survived the sweep that moved the rest to sim_timeout, and on the
+    # cluster one of these spent 600.04 s under a 600 s cap on the CPU while
+    # the GPU run passed -- which reads as a device-dependent failure and
+    # is not one.
+    if timeout is None:
+        timeout = sim_timeout(900)
     if mpi_cmd == "srun":
         cmd = ["srun", "-n", str(np_procs), str(executable),
                "--config", str(config)]
@@ -159,6 +145,9 @@ def _materialise_yaml(src: Path, dst: Path, outdir: Path, device: str,
     cfg["receivers"]["output"]["filename"] = "dummy"
 
     cfg["sources"] = source_section
+    if "file" in source_section:
+        cfg["simulation"].pop("steps")      # the observation file sets the window
+        cfg["simulation"].pop("t0", None)
 
     with open(dst, "w") as f:
         yaml.dump(cfg, f, default_flow_style=False)
@@ -225,7 +214,8 @@ def test_hdf5_mt_input_matches_yaml(
     # --- (b) HDF5 moment_tensor -----------------------------------------------
     h5_path = work / "sources.h5"
     _write_hdf5_mt_source(h5_path, inline_src, samples, mt_components,
-                          space_dim, dt, n_samples=SHORT_STEPS, shot_id=0)
+                          space_dim, dt, n_samples=SHORT_STEPS, shot_id=0,
+                          executable=executable, config=cfg_a)
 
     out_b = work / "results_h5"; out_b.mkdir()
     cfg_b = work / "config_h5.yaml"

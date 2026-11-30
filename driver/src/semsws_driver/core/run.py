@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Top-level `run()` entry point for the semsws-driver."""
 
 from __future__ import annotations
@@ -6,21 +7,15 @@ import logging
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
-import h5py
-
-from ..io import hdf5_schema as S
-from ..io.hdf5_v2 import merge_shot_outputs
+from ..io.observation import is_placed, merge_shots, shot_ids as read_shot_ids
 from ..runner import binding_policy_from, make_runner
 from ..runner.base import ShotResult, ShotTask
 from .layout import Layout
-from .manifest import Manifest, ShotEntry
-from .preflight import (
-    material_needs_export, mesh_needs_partition,
-    run_material_preflight, run_mesh_preflight,
-)
-from .run_config import RunConfig
+from .manifest import Manifest, ShotEntry, recorded_shots
+from .preflight import (material_needs_export, prepare_mesh, run_material_preflight,
+                        run_placement)
 from .template import (
     extract_run_config, load_template, render_all_shots,
 )
@@ -37,26 +32,6 @@ class RunResult:
     manifest_path: Optional[Path] = None
 
 
-def _enumerate_shot_ids(inputs_h5: Path) -> list[int]:
-    """Return the shot ids (as ints) present in the bundled HDF5."""
-    with h5py.File(str(inputs_h5), "r") as f:
-        if S.GROUP_SHOTS not in f:
-            raise ValueError(
-                f"{inputs_h5}: missing /{S.GROUP_SHOTS} group "
-                "(not a v2.0 input file)"
-            )
-        keys = sorted(f[S.GROUP_SHOTS].keys())
-    ids: list[int] = []
-    for k in keys:
-        try:
-            ids.append(int(k))
-        except ValueError:
-            raise ValueError(
-                f"{inputs_h5}: shot key {k!r} is not a 4-digit integer"
-            ) from None
-    return ids
-
-
 def _link_or_copy(src: Path, dst: Path) -> None:
     """Symlink the input HDF5 into <workdir>/inputs/, falling back to copy
     if the FS does not support symlinks (rare but possible)."""
@@ -66,6 +41,45 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         dst.symlink_to(src.resolve())
     except OSError:
         shutil.copy2(src, dst)
+
+
+def mergeable_shots(
+    layout: Layout,
+    shot_ids: list[int],
+    outcomes: Sequence[ShotResult | ShotEntry],
+) -> tuple[list[int], list[Path], list[int]]:
+    """Which shots may go into the merged bundle, each with its own id.
+
+    Returns (ids, files, left_out) with `ids[i]` the shot `files[i]` came from.
+
+    The pairing is the whole point. Filtering the files by `exists()` while
+    truncating the ids with `shot_ids[:len(files)]` is only the same thing when
+    the shots that produced nothing are the last ones. Lose shot 1 of
+    [0, 1, 2, 3] and shot 2's traces are written under id 1 and shot 3's under
+    id 2, `merge_shot_outputs` stamps `@shot_id` to match, and every reader
+    afterwards joins those traces to another shot's sources and receivers. The
+    file is internally consistent and carries no trace of the shift.
+
+    A shot that exited non-zero is left out even when a file is there: a run
+    that died part-way leaves a truncated HDF5 behind, and the merge cannot
+    tell it from a complete one.
+    """
+    failed = {
+        int(str(o.shot_id).split("_", 1)[-1])
+        for o in outcomes
+        if o.return_code != 0
+    }
+    ids: list[int] = []
+    files: list[Path] = []
+    left_out: list[int] = []
+    for sid in shot_ids:
+        path = layout.shot_seismograms(sid)
+        if sid in failed or not path.exists():
+            left_out.append(sid)
+            continue
+        ids.append(sid)
+        files.append(path)
+    return ids, files, left_out
 
 
 def run(
@@ -85,7 +99,7 @@ def run(
     config
         Path to the user-authored YAML template.
     inputs
-        Path to the v2.0 multi-shot HDF5 (sources + receivers + observed).
+        Path to the v3.0 multi-shot HDF5 (sources + receivers + observed).
     workdir
         Output directory. Will be created (skeleton: inputs/, shots/, results/).
     merge
@@ -110,11 +124,18 @@ def run(
     # 2. Place a copy of the template in <workdir>/config.yaml.
     shutil.copy2(cfg_path, L.config_copy_path)
 
+    # The observation file sets each shot's window: a campaign states only dt.
+    sim = template.get("simulation") or {}
+    stated = [k for k in ("steps", "t0") if k in sim]
+    if stated:
+        raise ValueError(f"{cfg_path}: simulation.{'/'.join(stated)} -- the observation file "
+                         f"{inputs_path} sets the window each shot computes; give only dt")
+
     # 3. Stage the input HDF5 under inputs/observations.h5.
     _link_or_copy(inputs_path, L.inputs_h5)
 
     # 4. Enumerate shot ids.
-    shot_ids = _enumerate_shot_ids(L.inputs_h5)
+    shot_ids = read_shot_ids(L.inputs_h5)
     if only_shots is not None:
         wanted = set(int(s) for s in only_shots)
         unknown = wanted - set(shot_ids)
@@ -127,19 +148,24 @@ def run(
         raise ValueError(f"{inputs_path}: no shots to run")
 
     # 5. Preflight.
-    mesh_override: Optional[dict] = None
-    material_override: Optional[dict] = None
     launcher = rc.effective_launcher()
-    if mesh_needs_partition(template.get("mesh", {}), rc.ranks_per_shot):
-        log.info("Running mesh preflight (partition_mesh)")
-        mesh_override = run_mesh_preflight(
-            mesh=template["mesh"], rc=rc, layout=L, launcher=launcher,
-        )
+    mesh_override = prepare_mesh(template, rc, L)
+    # A description not yet placed is placed once, on the campaign's mesh,
+    # for every shot (make_observation, beside the solver).
+    if not is_placed(L.inputs_h5):
+        placed = L.inputs_dir / "observations.placed.h5"
+        log.info("Placing %s on the mesh (make_observation)", inputs_path)
+        run_placement(template=template, rc=rc, layout=L, inputs_h5=L.inputs_h5,
+                      out=placed, launcher=launcher, mesh_override=mesh_override)
+        L.inputs_h5.unlink()
+        _link_or_copy(placed, L.inputs_h5)
+
+    material_override: Optional[dict] = None
     if material_needs_export(template.get("material", {})):
         log.info("Running material preflight (semsws_export_model)")
         material_override = run_material_preflight(
             template=template, rc=rc, layout=L,
-            inputs_h5=L.inputs_h5, launcher=launcher,
+            inputs_h5=L.inputs_h5, launcher=launcher, mesh_override=mesh_override,
         )
 
     # 6. Render per-shot YAMLs.
@@ -167,16 +193,9 @@ def run(
         ))
 
     runner = make_runner(rc)
-    binding = binding_policy_from(rc)
+    binding = binding_policy_from(rc, report_affinity=report_affinity)
     if report_affinity:
-        # Append the bundled rank wrapper so each rank prints [AFF] ...
-        # to its shot's stderr.log before exec'ing the next thing.
-        from ..scripts import script_path
-        aff_script = script_path("report_affinity.sh")
-        binding.rank_wrapper = (
-            list(binding.rank_wrapper or []) + [str(aff_script)]
-        )
-        log.info("Affinity reporting enabled via %s", aff_script)
+        log.info("Affinity reporting enabled via %s", binding.rank_wrapper[-1])
     log.info("Submitting %d shots via %s/%s",
              len(tasks), rc.scheduler, launcher)
     outcomes = runner.submit(tasks, binding=binding)
@@ -184,17 +203,27 @@ def run(
     # 8. Optional merge.
     merged: Optional[Path] = None
     if merge:
-        per_shot_files = [L.shot_seismograms(sid) for sid in shot_ids
-                          if L.shot_seismograms(sid).exists()]
+        merge_ids, per_shot_files, left_out = mergeable_shots(
+            L, shot_ids, list(outcomes))
+        if left_out:
+            log.warning(
+                "merging %d of %d shots; %s produced no usable output and "
+                "are absent from %s",
+                len(merge_ids), len(shot_ids),
+                ", ".join(str(s) for s in left_out), L.merged_path,
+            )
         if per_shot_files:
-            merged = merge_shot_outputs(
+            merged = merge_shots(
                 sources=per_shot_files,
                 output=L.merged_path,
-                output_shot_ids=shot_ids[:len(per_shot_files)],
+                output_shot_ids=merge_ids,
             )
 
-    # 9. Manifest.
+    # 9. Manifest. A shot this run did not run (`only_shots`) keeps its entry:
+    # its output is still there, and so is how it ended.
     manifest = Manifest.begin(semsws_binary=rc.binary)
+    manifest.shots += [e for sid, e in sorted(recorded_shots(L.manifest_path).items())
+                       if sid not in shot_ids and L.shot_dir(sid).is_dir()]
     for outcome in outcomes:
         manifest.shots.append(ShotEntry(
             shot_id=outcome.shot_id.split("_", 1)[-1],

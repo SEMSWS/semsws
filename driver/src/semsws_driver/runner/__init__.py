@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 from .base import Runner, ShotTask, ShotResult
 from .local import LocalRunner
 from .mpi_direct import MpiDirectRunner

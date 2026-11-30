@@ -1,0 +1,29 @@
+name: Whole Earth, spherical PREM, coupled fluid-solid -- the mesh
+
+simulation:
+  order: 4
+
+mesh:
+  type: cubed_sphere
+  # The 1D model the mesh is cut against, and the direction a station's
+  # latitude and longitude point in. Its depth is measured from the mesh's
+  # own free surface, not from this model's surface radius -- with relief
+  # the two differ by the relief. Read by the mesher and by the run alike.
+  model: prem
+  # No default: a mesh file does not record whether it was stretched onto
+  # the spheroid, and a wrong guess puts every station up to 14 km from
+  # where it belongs.
+  ellipticity: false
+  file: 1_prem_spherical.mesh
+  # 0.004 Hz is a 250 s period, which is where mode summation has something to
+  # compare against. Raising it raises the element count as the cube.
+  max_freq: 0.004
+  ppw: 5.0
+  cubed_sphere:
+    domain: ball
+    # 16 elements along one edge of one cube face at the surface. Zero would
+    # let the doubling solver choose from the model; this is the count the
+    # validation ran at.
+    n_along: 16
+    # Two is enough for a sphere: one 625 km element edge sits 1.16 m off it.
+    geometry_order: 2

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # ============================================================
 # 3D Elastic 2-Layer Benchmark — visco-elastic variant
 #

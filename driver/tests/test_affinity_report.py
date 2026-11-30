@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Smoke tests for the --report-affinity wrapper and affinity-report CLI."""
 
 from __future__ import annotations
@@ -86,3 +87,60 @@ def test_affinity_report_slot_reuse_is_ok(tmp_path, capsys):
     assert rc == 0
     captured = capsys.readouterr()
     assert "no time-overlapping collisions" in captured.out
+
+
+def _two_shots_sharing_a_cpu(work: Path) -> None:
+    """Two shots, same host, same CPU, no manifest written."""
+    for sid in ("0000", "0001"):
+        d = work / "shots" / f"shot_{sid}"
+        d.mkdir(parents=True)
+        (d / f"shot_{sid}.stderr.log").write_text(
+            f"[AFF] host=H rank=0 local=0 pid=1{sid} aff=0 psr=0\n"
+        )
+
+
+@pytest.mark.parametrize("manifest", ["absent", "unreadable"])
+def test_affinity_report_says_why_it_cannot_tell_reuse_from_overlap(
+    tmp_path, capsys, manifest
+):
+    """Without windows every shared CPU reads as a collision -- say so.
+
+    The report separates slot reuse from a real collision by the two shots'
+    time windows, and those come from `manifest.json`. With no windows the
+    `wa and wb` test is false for every pair, so every shared CPU is reported
+    and the command exits 2 -- which is the same answer it gives when the
+    shots genuinely did overlap. A user cannot tell the two apart from the
+    exit code, so the reason has to be on stderr.
+
+    Unreadable was fixed and absent was not, and absent is the ordinary case:
+    a run killed before it wrote its manifest leaves the logs and no manifest.
+    """
+    work = tmp_path / "work"
+    _two_shots_sharing_a_cpu(work)
+    if manifest == "unreadable":
+        (work / "manifest.json").write_text('{"shots": [')   # truncated
+
+    rc = main(["affinity-report", "--workdir", str(work)])
+    err = capsys.readouterr().err
+    print(err)
+
+    # It still reports the overlap it cannot rule out, and still fails.
+    assert rc == 2
+    assert "COLLISION" in err
+
+    # And it names the file and what is missing. Asserting the exit code alone
+    # would pass against the code this was written for.
+    assert "manifest.json" in err
+    assert "time windows are unavailable" in err
+
+
+def test_affinity_report_expands_cpu_ranges(tmp_path, capsys):
+    """taskset prints ranges: 0-3 and 2-5 share CPUs 2 and 3, however spelt."""
+    work = tmp_path / "work"
+    for sid, aff in (("0000", "0-3"), ("0001", "2-5")):
+        d = work / "shots" / f"shot_{sid}"
+        d.mkdir(parents=True)
+        (d / f"shot_{sid}.stderr.log").write_text(
+            f"[AFF] host=H rank=0 local=0 pid=1 aff={aff} psr=0\n")
+    assert main(["affinity-report", "--workdir", str(work)]) == 2
+    assert "share cpus [2, 3]" in capsys.readouterr().err

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // hdf5_reader_catalog_test — ReadCatalog happy/error paths.
 
 #include "srcrecv/HDF5ObservedReader.hpp"
@@ -15,15 +16,9 @@ using sem_test::MakeTempH5Path;
 using sem_test::PathGuard;
 using sem_test::WriteFixture;
 
-#define REQUIRE(expr) do { \
-    if (!(expr)) { \
-        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
-        std::exit(1); \
-    } \
-} while (0)
-
-// Spawn this process in a subprocess and require it to fail with non-zero
-// exit. We use fork() to detect MFEM_ABORT (which calls abort/exit).
+#include "Require.hpp"
+// Spawn this process in a subprocess and require it to refuse: an abort
+// (MFEM_ABORT calls abort/exit) or a thrown refusal (Refuse) both count.
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -33,7 +28,7 @@ bool CallAborts(F&& fn) {
     if (pid == 0) {
         // Silence abort stderr.
         (void)!::freopen("/dev/null", "w", stderr);
-        try { fn(); } catch (...) { std::_Exit(0); }
+        try { fn(); } catch (...) { std::_Exit(1); }
         std::_Exit(0);
     }
     int status = 0;
@@ -48,7 +43,7 @@ void TestHappyPath() {
     WriteFixture(path, spec);
 
     auto cat = HDF5ObservedReader::ReadCatalog(path, 2);
-    REQUIRE(cat.format_version == "2.0");
+    REQUIRE(cat.format_version == "4.0");
     REQUIRE(std::abs(cat.dt - 1e-3) < 1e-15);
     REQUIRE(cat.t0 == 0.0);
     REQUIRE(cat.n_samples == 8);
@@ -62,11 +57,12 @@ void TestHappyPath() {
             REQUIRE(r.position.Size() == 2);
             REQUIRE(r.position(0) == 10.0);
             REQUIRE(r.position(1) == 20.0);
-            // pressure + velocity, no weights
+            // pressure + velocity; a key's weight is one dataset, so its PS
+            // has the one R0003's PS brought (ones for R0001), its VEL none
             bool saw_p = false, saw_v = false;
             for (const auto& ch : r.channels) {
                 if (ch.type == ReceiverType::Pressure) {
-                    saw_p = true; REQUIRE(!ch.has_weight);
+                    saw_p = true; REQUIRE(ch.has_weight);
                 } else if (ch.type == ReceiverType::Velocity) {
                     saw_v = true; REQUIRE(!ch.has_weight);
                 }
@@ -107,9 +103,10 @@ void TestErrorPaths() {
         REQUIRE(CallAborts([&]{ HDF5ObservedReader::ReadCatalog(p, 2); }));
     }
 
-    // Wrong major version (now: 1.x is rejected; users must migrate)
-    {
-        auto spec = MakeBasic2DSpec(); spec.override_format_version = "1.0";
+    // Wrong major version: an observation file is 4.x, and the bundles
+    // before it are not read at all.
+    for (const char* version : {"1.0", "2.0", "3.0"}) {
+        auto spec = MakeBasic2DSpec(); spec.override_format_version = version;
         auto p = MakeTempH5Path("cat_bad_ver"); PathGuard g{p};
         WriteFixture(p, spec);
         REQUIRE(CallAborts([&]{ HDF5ObservedReader::ReadCatalog(p, 2); }));
@@ -168,35 +165,53 @@ void TestErrorPaths() {
         REQUIRE(CallAborts([&]{ HDF5ObservedReader::ReadCatalog(p, 2); }));
     }
 
-    // F14: units != "SI" → reject
-    {
-        auto spec = MakeBasic2DSpec();
-        auto p = MakeTempH5Path("cat_units"); PathGuard g{p};
-        WriteFixture(p, spec);
-        // Re-open and overwrite the units attribute with "CGS".
-        hid_t f = H5Fopen(p.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
-        if (H5Aexists(f, "units") > 0) {
-            H5Adelete(f, "units");
-        }
-        sem_test::WriteStringAttr(f, "units", "CGS");
-        H5Fclose(f);
-        REQUIRE(CallAborts([&]{ HDF5ObservedReader::ReadCatalog(p, 2); }));
-    }
-
-    // F13: receiver group with an unknown dataset name → reject
+    // A record key that is no quantity → reject
     {
         auto spec = MakeBasic2DSpec();
         auto p = MakeTempH5Path("cat_grad"); PathGuard g{p};
         WriteFixture(p, spec);
-        // Add a "gradient" dataset under R0001.
         hid_t f = H5Fopen(p.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
-        hid_t r0 = H5Gopen2(f, "/shots/0000/receivers/R0001", H5P_DEFAULT);
-        hsize_t d[1] = { 8 };
-        hid_t sp_id = H5Screate_simple(1, d, nullptr);
-        hid_t ds = H5Dcreate2(r0, "gradient", H5T_NATIVE_FLOAT, sp_id,
-                              H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-        H5Dclose(ds); H5Sclose(sp_id);
-        H5Gclose(r0); H5Fclose(f);
+        H5Lmove(f, "/shots/0/data/PS", f, "/shots/0/data/GRADIENT", H5P_DEFAULT, H5P_DEFAULT);
+        H5Fclose(f);
+        REQUIRE(CallAborts([&]{ HDF5ObservedReader::ReadCatalog(p, 2); }));
+    }
+}
+
+// The zne flag of a vector key's records. Without it every record is x/y/z.
+// zne is read and rotated back to x/y/z (test/consistency/test_zne_observed.py
+// checks the gradient that gives); this fixture is 2D, where there is no
+// north, so a zne record is refused here.
+void SetVelocityZne(const std::string& path, signed char flag) {
+    hid_t f = H5Fopen(path.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+    hid_t kg = H5Gopen2(f, "/shots/0/data/VEL", H5P_DEFAULT);
+    REQUIRE(kg >= 0);
+    const signed char flags[2] = {flag, 0};
+    hsize_t n[1] = {2};
+    hid_t sp = H5Screate_simple(1, n, nullptr);
+    hid_t ds = H5Dcreate2(kg, "zne", H5T_NATIVE_SCHAR, sp, H5P_DEFAULT, H5P_DEFAULT,
+                          H5P_DEFAULT);
+    H5Dwrite(ds, H5T_NATIVE_SCHAR, H5S_ALL, H5S_ALL, H5P_DEFAULT, flags);
+    H5Dclose(ds); H5Sclose(sp); H5Gclose(kg); H5Fclose(f);
+}
+
+void TestFrame() {
+    {
+        auto p = MakeTempH5Path("cat_no_frame"); PathGuard g{p};
+        WriteFixture(p, MakeBasic2DSpec());
+        auto cat = HDF5ObservedReader::ReadCatalog(p, 2);
+        REQUIRE(cat.receivers.size() == 3);
+    }
+    {
+        auto p = MakeTempH5Path("cat_cartesian"); PathGuard g{p};
+        WriteFixture(p, MakeBasic2DSpec());
+        SetVelocityZne(p, 0);
+        auto cat = HDF5ObservedReader::ReadCatalog(p, 2);
+        REQUIRE(cat.receivers.size() == 3);
+    }
+    {
+        auto p = MakeTempH5Path("cat_zne"); PathGuard g{p};
+        WriteFixture(p, MakeBasic2DSpec());
+        SetVelocityZne(p, 1);
         REQUIRE(CallAborts([&]{ HDF5ObservedReader::ReadCatalog(p, 2); }));
     }
 }
@@ -204,5 +219,6 @@ void TestErrorPaths() {
 int main() {
     TestHappyPath();
     TestErrorPaths();
+    TestFrame();
     return 0;
 }

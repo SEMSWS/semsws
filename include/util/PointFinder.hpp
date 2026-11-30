@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file PointFinder.hpp
  * @brief Custom point location for SEMSWS (replaces FindPointsGSLIB)
@@ -39,9 +40,10 @@ struct PointLocation {
  * @brief Locates physical points within a parallel mesh
  *
  * Algorithm:
- * 1. Each rank searches its local elements for the query points
+ * 1. Each rank searches the local elements near each query point, found
+ *    through a uniform grid of the elements' bounding boxes
  * 2. For each element, use Newton iteration to find reference coordinates
- * 3. Communicate results across all ranks to determine point ownership
+ * 3. Resolve the owner of points held by several ranks (partition seams)
  *
  * This implementation works with any precision (float or double) since
  * it uses MFEM's real_t throughout.
@@ -71,12 +73,27 @@ public:
     /**
      * @brief Find multiple points in the mesh
      * @param points Point coordinates [dim * npts] in byVDIM ordering
-     * @return Vector of PointLocation results
      *
-     * After calling this, use GetElem(), GetProc(), GetCode(), GetReferencePosition()
-     * to access results (compatible with FindPointsGSLIB interface).
+     * After calling this, GetCode() and GetProc() hold every point's result on
+     * every rank; GetElem() and GetReferencePosition() hold it on the owner,
+     * the only rank that evaluates anything there, and 0 elsewhere.
+     *
+     * Communication: one reduction of two integers a point, and for points on
+     * a partition seam only, their candidates point to point to the lowest
+     * rank holding them and one integer each back to all.
      */
     void FindPoints(const Vector& points);
+
+    /**
+     * @brief Search only this rank's elements, and do not share the result.
+     *
+     * Afterwards GetCode()[i] is 0 where this rank holds point i and 2 where
+     * it does not, and GetProc()[i] is this rank where it does. Several ranks
+     * can hold a point on a shared face; choosing one is the caller's, and
+     * costs one integer per point (e.g. MPI_Allreduce MIN of the rank).
+     * FindPoints is this plus the tie rule applied across ranks.
+     */
+    void FindPointsLocal(const Vector& points);
 
     // FindPointsGSLIB-compatible interface
     const Array<unsigned int>& GetElem() const { return elem_; }
@@ -92,7 +109,30 @@ private:
      * @param[out] ref_pt Reference coordinates if found
      * @return true if point found in local mesh
      */
-    bool SearchLocalMesh(const Vector& phys_pt, int& elem, Vector& ref_pt);
+    /// The parallel half of FindPoints: every rank learns every owner.
+    void ResolveOwners();
+
+    /// Bin the elements' bounding boxes into a uniform grid (Setup).
+    void BuildGrid();
+
+    /// The grid cell along axis d holding coordinate x, clamped to the grid.
+    int CellOf(real_t x, int d) const;
+
+    /// A point on a shared face, edge or corner is in every element there,
+    /// within the accuracy of the solve. Of those this keeps the one the point
+    /// is deepest inside (Depth), and among elements within that accuracy of
+    /// each other the one whose centre comes first (CenterBefore): a choice
+    /// the partition does not enter, where taking the first element that says
+    /// yes made it one. Not the global number: ParMesh numbers rank by rank.
+    bool SearchLocalMesh(const Vector& phys_pt, int& elem, Vector& ref_pt,
+                         real_t& depth, real_t& tol);
+
+    /// How far inside its reference element `ref_pt` lies, in reference
+    /// coordinates: the distance to the nearest face, negative outside.
+    static real_t Depth(const Vector& ref_pt, Geometry::Type geom);
+
+    /// Lexicographic order of two element centres, the tie-break above.
+    static bool CenterBefore(const real_t* a, const real_t* b, int dim);
 
     /**
      * @brief Check if point is inside element using Newton iteration
@@ -101,12 +141,28 @@ private:
      * @param[out] ref_pt Reference coordinates
      * @return true if point is inside element (within tolerance)
      */
-    bool NewtonSolve(int elem, const Vector& phys_pt, Vector& ref_pt);
+    bool NewtonSolve(int elem, const Vector& phys_pt, Vector& ref_pt,
+                     real_t* depth = nullptr, real_t* tol = nullptr);
 
     /**
      * @brief Check if reference point is within element bounds
+     * @param tol How far outside the reference element still counts as inside,
+     *            in reference coordinates. NewtonSolve derives it from the
+     *            residual it accepted; it is not a fixed constant.
      */
-    bool IsInsideReferenceElement(const Vector& ref_pt, Geometry::Type geom) const;
+    bool IsInsideReferenceElement(const Vector& ref_pt, Geometry::Type geom,
+                                  real_t tol) const;
+
+    /**
+     * @brief Move a reference point that sits just outside onto the boundary
+     *
+     * A point on an element face solves to a reference coordinate of 0 or 1
+     * give or take the accuracy of the solve, and the caller evaluates the
+     * field there. Left alone, the ones that land outside extrapolate the
+     * element's polynomial past its own face; projected, they are evaluated on
+     * the face, which is where the point physically is.
+     */
+    void ClampToReferenceElement(Vector& ref_pt, Geometry::Type geom) const;
 
     /**
      * @brief Get element bounding box for quick rejection test
@@ -128,11 +184,26 @@ private:
     std::vector<Vector> elem_bb_max_;
     bool bbox_computed_ = false;
 
+    // The grid: cell (i, j, k) lists, ascending, the elements whose widened
+    // box reaches it, at cell_elems_[cell_start_[c] .. cell_start_[c + 1]).
+    real_t grid_lo_[3] = {0, 0, 0};
+    real_t grid_hi_[3] = {0, 0, 0};
+    real_t grid_h_[3] = {1, 1, 1};
+    int grid_n_[3] = {1, 1, 1};
+    std::vector<int> cell_start_;
+    std::vector<int> cell_elems_;
+
     // Results (FindPointsGSLIB-compatible)
     Array<unsigned int> elem_;
     Array<unsigned int> proc_;
     Array<unsigned int> code_;
     Vector ref_pos_;
+    // per point, from the element chosen: Depth, the containment tolerance it
+    // was accepted with, and its centre (ResolveOwners' tie-break)
+    Vector depth_;
+    Vector tol_;
+    Vector center_;
+    std::vector<Vector> elem_center_;
 };
 
 }  // namespace SEM

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file MaterialFactory.hpp
  * @brief Centralized MaterialType → concrete Material class dispatch
@@ -29,8 +30,8 @@ namespace material {
  * @brief Create a material instance from a MaterialConfig.
  *
  * Dispatches on (dim, cfg.material_type) to the appropriate derived class's
- * static FromConfig() factory, then applies ApplyAttenuationCorrection() so
- * that the returned material is ready for operator setup.
+ * static FromConfig() factory, which returns a material ready for operator
+ * setup: an attenuating one has its moduli unrelaxed already.
  *
  * @param cfg         Material configuration (contains material_type string)
  * @param fes_scalar  Scalar FE space (used by all FromConfig implementations)

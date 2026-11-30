@@ -1,9 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """HDF5 source-input consistency test.
 
 Generates a reproducible STF sample sequence and runs the same waveform
 config twice:
   (a) wavelet.type=external, reading the STF from an ASCII 2-column file,
-  (b) sources.file=<bundle.h5>, reading the STF from /shots/<id>/sources/S0001/stf.
+  (b) sources.file=<observation.h5>, the STF given to an observation file
+      (semsws_driver.io.observation) and placed by make_observation.
 
 The two runs must produce bit-exact ASCII receiver traces because both
 paths feed the same numerical samples — no wavelet formula is re-computed.
@@ -27,6 +29,8 @@ TEST_ROOT = Path(__file__).parent.parent
 SCRIPTS_DIR = TEST_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 from compare_waveforms import read_sem_ascii  # noqa: E402
+sys.path.insert(0, str(TEST_ROOT))
+from conftest import make_observation, sim_timeout  # noqa: E402
 
 CASES = [
     ("2D/elastic", TEST_ROOT / "waveform" / "2D" / "elastic" / "config.yaml"),
@@ -53,36 +57,30 @@ def _write_ascii_stf(path: Path, samples: np.ndarray, dt: float) -> None:
 
 
 def _write_hdf5_sources(path: Path, src_def: dict, samples: np.ndarray,
-                        space_dim: int, dt: float, n_samples: int,
-                        shot_id: int = 0) -> None:
-    """Write a v2.0 HDF5 file with one source under /shots/<shot_id>/sources/S0001/."""
-    import h5py
-    with h5py.File(path, "w") as f:
-        f.attrs["format_version"] = "2.0"
-        f.attrs["dt"] = float(dt)
-        f.attrs["t0"] = 0.0
-        f.attrs["n_samples"] = np.int64(n_samples)
-        f.attrs["space_dim"] = np.int32(space_dim)
-        f.attrs["coord_system"] = "cartesian"
-        f.attrs["units"] = "SI"
-
-        gshot = f.create_group(f"shots/{shot_id:04d}")
-        gshot.attrs["shot_id"] = np.int32(shot_id)
-        gsrc = gshot.create_group("sources")
-        s = gsrc.create_group("S0001")
-        s.attrs["id"] = np.int32(1)
-        s.attrs["label"] = src_def.get("name", "")
-        s.attrs["type"] = src_def["type"]
-        s.attrs["position"] = np.asarray(
-            src_def["location"][:space_dim], dtype=np.float64)
-        if src_def["type"] == "force":
-            s.attrs["direction"] = np.asarray(
-                src_def["direction"][:space_dim], dtype=np.float64)
-        s.create_dataset("stf", data=samples.astype(np.float64))
+                        space_dim: int, dt: float, n_samples: int, shot_id: int = 0, *,
+                        executable: Path, config: Path, stf_t0: float = 0.0,
+                        window: int | None = None) -> None:
+    """An observation file with one source: `samples` from `stf_t0` on `dt`,
+    in a record window of `window` (default `n_samples`) samples from 0."""
+    from semsws_driver.io.observation import Observation, Source
+    obs = Observation(dt=dt, n_samples=window or n_samples, space_dim=space_dim)
+    pos = tuple(src_def["location"][:space_dim])
+    kw = dict(stf=np.asarray(samples, float), stf_dt=dt, stf_t0=stf_t0)
+    src = (Source.force(pos, f=tuple(src_def["direction"][:space_dim]), **kw)
+           if src_def["type"] == "force" else Source.pressure(pos, **kw))
+    obs.add_shot(shot_id, [src])
+    make_observation(executable, config, obs, path)
 
 
 def _run(executable: Path, np_procs: int, config: Path,
-         mpi_cmd: str, cwd: Path, timeout: int = 600) -> tuple[bool, str]:
+         mpi_cmd: str, cwd: Path, timeout: int | None = None) -> tuple[bool, str]:
+    # The cap belongs with all the others. Sitting in a default argument
+    # it survived the sweep that moved the rest to sim_timeout, and on the
+    # cluster one of these spent 600.04 s under a 600 s cap on the CPU while
+    # the GPU run passed -- which reads as a device-dependent failure and
+    # is not one.
+    if timeout is None:
+        timeout = sim_timeout(900)
     if mpi_cmd == "srun":
         cmd = ["srun", "-n", str(np_procs), str(executable),
                "--config", str(config)]
@@ -128,8 +126,11 @@ def _materialise_yaml(src: Path, dst: Path, outdir: Path, device: str,
     cfg["receivers"]["output"]["formats"] = ["ascii"]
     cfg["receivers"]["output"]["filename"] = "dummy"
 
-    # Replace sources section wholesale.
+    # Replace sources section wholesale. An observation file sets the window.
     cfg["sources"] = source_section
+    if "file" in source_section:
+        cfg["simulation"].pop("steps", None)
+        cfg["simulation"].pop("t0", None)
 
     with open(dst, "w") as f:
         yaml.dump(cfg, f, default_flow_style=False)
@@ -189,7 +190,7 @@ def test_hdf5_source_input_matches_external_ascii(
     # --- Run (b): HDF5 source input -----------------------------------------
     h5_path = work / "sources.h5"
     _write_hdf5_sources(h5_path, inline_src, samples, space_dim, dt,
-                        n_samples=SHORT_STEPS, shot_id=0)
+                        n_samples=SHORT_STEPS, shot_id=0, executable=executable, config=cfg_a)
 
     out_b = work / "results_h5"; out_b.mkdir()
     cfg_b = work / "config_h5.yaml"
@@ -226,3 +227,163 @@ def test_hdf5_source_input_matches_external_ascii(
 
     assert not failures, f"{case_id}: {len(failures)} mismatches:\n" + \
                           "\n".join(failures)
+
+
+# ---------------------------------------------------------------------------
+# The bundle's @t0
+# ---------------------------------------------------------------------------
+#
+# Sample k of a bundle's STF is at @t0 + k @dt.
+
+T0_NT, T0_DT, T0_F0, T0_DELAY = 300, 2.0e-4, 25.0, 0.03
+
+
+def _t0_config(work: Path, name: str, sources: dict, sim_t0: float = 0.0,
+               formats: tuple = ("ascii",)) -> Path:
+    out = work / name
+    out.mkdir()
+    cfg = {
+        "name": "stf t0",
+        "simulation": {"dimension": 2, "order": 3, "steps": T0_NT, "dt": T0_DT,
+                       "t0": sim_t0, "cfl_factor": 0.3, "directory": str(out),
+                       "log_interval": 100000},
+        "mesh": {"type": "internal", "origin": [0.0, 0.0], "size": [1000.0, 1000.0],
+                 "elements": [16, 16], "max_freq": 25.0, "ppw": 3.0},
+        "material": {"type": "isotropic_elastic", "format": "constant",
+                     "vp": 3000.0, "vs": 1732.0, "rho": 2500.0},
+        "boundary": {"absorbing": {"sides": [], "thickness": 0.0, "alpha": 0.0},
+                     "dirichlet": []},
+        "sources": sources,
+        "receivers": {"output": {"formats": list(formats), "filename": "rcv"},
+                      "type": ["DISP", "VEL"],
+                      "list": [{"name": "R0", "location": [700.0, 650.0]},
+                               {"name": "R1", "location": [300.0, 350.0]}]},
+        "device": {"type": "cpu"},
+    }
+    if "file" in sources:
+        # An observation file sets the window.
+        del cfg["simulation"]["steps"], cfg["simulation"]["t0"]
+    path = work / f"{name}.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
+_T0_SOURCE = {"name": "", "type": "force", "location": [430.0, 470.0],
+              "direction": [0.3, -1.0]}
+
+
+_EXE: list = []
+
+
+@pytest.fixture(autouse=True)
+def _remember_executable(executable):
+    _EXE[:] = [executable]
+
+
+def _t0_bundle(work: Path, name: str, steps: float, n: int) -> dict:
+    """The same Ricker, sampled from stf_t0 = `steps` dt, in the window [0,
+    T0_NT) of the runs."""
+    t = (np.arange(n) + steps) * T0_DT - T0_DELAY
+    a = (np.pi * T0_F0 * t) ** 2
+    path = work / f"{name}.h5"
+    mesh = _t0_config(work, f"{name}_mesh", {"list": [{**_T0_SOURCE, "wavelet": {
+        "type": "ricker", "frequency": T0_F0, "delay": T0_DELAY, "amplitude": 1.0}}]})
+    _write_hdf5_sources(path, _T0_SOURCE, 1.0e9 * (1.0 - 2.0 * a) * np.exp(-a), 2, T0_DT, n,
+                        executable=_EXE[0], config=mesh, stf_t0=steps * T0_DT, window=T0_NT)
+    return {"file": str(path), "shot_id": 0}
+
+
+def _t0_traces(work: Path, name: str) -> dict[str, np.ndarray]:
+    traces = {}
+    for path in sorted((work / name).iterdir()):
+        if path.suffix in (".d", ".v"):
+            traces[path.name] = read_sem_ascii(path).data
+    assert traces, f"no traces in {work / name}"
+    return traces
+
+
+def _t0_run(executable, np_procs, mpi_cmd, config: Path) -> None:
+    ok, msg = _run(executable.resolve(), np_procs, config, mpi_cmd, cwd=config.parent,
+                   timeout=sim_timeout(300))
+    assert ok, msg
+
+
+def test_hdf5_source_t0_is_honoured(executable, np_procs, mpi_cmd, tmp_path):
+    """Written from 15 steps early, or from half a step early, it is the same
+    source: the first bit for bit (a whole number of steps is a move), the
+    second to the resample's accuracy."""
+    _t0_run(executable, np_procs, mpi_cmd,
+            _t0_config(tmp_path, "zero", _t0_bundle(tmp_path, "zero", 0, T0_NT)))
+    ref = _t0_traces(tmp_path, "zero")
+    scale = max(float(np.max(np.abs(v))) for v in ref.values())
+    for name, steps, n, tol in (("early", -15, T0_NT + 15, 0.0),
+                                ("half", -0.5, T0_NT + 1, 1e-5)):
+        _t0_run(executable, np_procs, mpi_cmd,
+                _t0_config(tmp_path, name, _t0_bundle(tmp_path, name, steps, n)))
+        got = _t0_traces(tmp_path, name)
+        assert got.keys() == ref.keys()
+        err = max(float(np.max(np.abs(got[k] - r))) for k, r in ref.items()) / scale
+        print(f"\n{name}: max |diff| / max |trace| = {err:.3e}")
+        assert err <= tol, f"{name}: {err:.3e} > {tol}"
+
+
+def test_hdf5_source_uncovered_window_is_zero_outside(executable, np_procs, mpi_cmd, tmp_path,
+                                                      solver_precision):
+    """A record that starts late or ends early is the wavelet with zero outside
+    its samples, as it was padded before: the same traces as the whole record
+    zeroed there. A cut where the wavelet is not zero is warned about once;
+    a clean one is not."""
+    import h5py
+
+    def zero(bundle, off):
+        with h5py.File(bundle["file"], "a") as f:
+            stf = f["shots/0/sources/1/stf"]
+            x = stf[...]
+            x[off] = 0.0
+            stf[...] = x
+        return bundle
+
+    k = np.arange(T0_NT)
+    tail = T0_NT - 40
+    for name, steps, n, off, ref_off, warned in (
+            ("late", 40, T0_NT - 40, None, k < 40, True),
+            ("short", 0, tail, None, k >= tail, True),
+            ("clean", 0, tail, np.arange(tail) >= tail - 10, k >= tail - 10, False)):
+        ok, msg = _run(executable.resolve(), np_procs,
+                       _t0_config(tmp_path, f"{name}_ref",
+                                  zero(_t0_bundle(tmp_path, f"{name}_ref", 0, T0_NT), ref_off)),
+                       mpi_cmd, cwd=tmp_path, timeout=sim_timeout(300))
+        assert ok, msg
+        bundle = _t0_bundle(tmp_path, name, steps, n)
+        if off is not None:
+            zero(bundle, off)
+        config = _t0_config(tmp_path, name, bundle)
+        r = subprocess.run([mpi_cmd, "-np", str(np_procs), str(executable.resolve()),
+                            "--config", str(config)], cwd=tmp_path, capture_output=True,
+                           text=True, timeout=sim_timeout(300))
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        text = r.stdout + r.stderr
+        assert text.count("does not cover the simulation's") == (1 if warned else 0), text
+        ref, got = _t0_traces(tmp_path, f"{name}_ref"), _t0_traces(tmp_path, name)
+        scale = max(float(np.max(np.abs(v))) for v in ref.values())
+        # A whole-step move is exact in any precision; a record of another
+        # length is resampled, to the precision's rounding.
+        tol = 0.0 if steps else (1e-6 if solver_precision == "double" else 1e-5)
+        err = max(float(np.max(np.abs(got[t] - x))) for t, x in ref.items()) / scale
+        assert err <= tol, f"{name}: {err:.3e} > {tol}"
+
+
+def test_hdf5_source_round_trip_from_a_negative_t0(executable, np_procs, mpi_cmd, tmp_path):
+    """A run from simulation.t0 = -20 dt writes its sources under @t0 = -20 dt;
+    run again from the bundle, the source is where the wavelet put it."""
+    t0 = -20 * T0_DT
+    ricker = {"list": [{**_T0_SOURCE, "wavelet": {"type": "ricker", "frequency": T0_F0,
+                                                   "delay": T0_DELAY, "amplitude": 1.0e9}}]}
+    _t0_run(executable, np_procs, mpi_cmd,
+            _t0_config(tmp_path, "ricker", ricker, sim_t0=t0, formats=("ascii", "hdf5")))
+    (bundle,) = (tmp_path / "ricker").glob("*.h5")
+    _t0_run(executable, np_procs, mpi_cmd,
+            _t0_config(tmp_path, "again", {"file": str(bundle), "shot_id": 0}, sim_t0=t0))
+    ref, got = _t0_traces(tmp_path, "ricker"), _t0_traces(tmp_path, "again")
+    for trace, r in ref.items():
+        np.testing.assert_array_equal(got[trace], r, err_msg=trace)

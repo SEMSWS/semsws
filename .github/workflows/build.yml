@@ -2,10 +2,15 @@ name: build
 
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+    # `main` is the trunk; `cc-fwi` is the live CC-FWI working branch. A
+    # branch not listed here gets no CI at all, so add new long-lived
+    # branches as they are cut.
+    branches: [main, cc-fwi]
   workflow_dispatch:
+  # The solver's pytest suites run here and nowhere else on a timer. See the
+  # "Run the solver pytest suites" step for why they are not on every push.
+  schedule:
+    - cron: '0 17 * * *'   # 02:00 JST
 
 # Cancel in-flight runs of the same branch when a new commit arrives.
 concurrency:
@@ -23,7 +28,11 @@ jobs:
       # Versions of dependencies built from source. Bump these together with
       # the cache key below.
       HYPRE_TAG:    v2.33.0
-      MFEM_TAG:     v4.9
+      # v4.10, not v4.9: src/CMakeLists.txt requires MFEM >= 4.9.1
+      # (BBoxTensorGridMap), the tag v4.9 is 4.9.0, and there is no v4.9.1
+      # tag. CI kept passing on a cached older tree until the requirement
+      # landed and then could not configure at all.
+      MFEM_TAG:     v4.10
       YAMLCPP_TAG:  yaml-cpp-0.9.0
       ADIOS2_TAG:   v2.10.2
 
@@ -41,7 +50,12 @@ jobs:
       METIS_LIBRARIES:    /usr/lib/x86_64-linux-gnu/libmetis.so
 
     steps:
+      # A schedule runs this file as the default branch holds it and checks
+      # that branch out. The nightly suites are for main, the branch in use,
+      # so a scheduled run checks out main whichever branch carries the timer.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'main' || '' }}
 
       # -----------------------------------------------------------------
       # System packages: compiler toolchain, OpenMPI, parallel HDF5, METIS.
@@ -194,7 +208,22 @@ jobs:
       # built-in FindHDF5 can usually follow HDF5_ROOT, but on Ubuntu's
       # split layout the explicit form is more reliable). yaml-cpp and
       # ADIOS2 are picked up via CMAKE_PREFIX_PATH.
+      #
+      # SEM_BUILD_COUPLING_PROBES is on because several test/coupling/ cases
+      # skip themselves without those three small binaries, and a nightly that
+      # reports a green coupling suite having run almost none of it is worse
+      # than no nightly.
       # -----------------------------------------------------------------
+      # -march=x86-64-v3 overrides the -march=native that src/CMakeLists.txt
+      # prepends: the caller's flags come after it, and the last -march wins.
+      # ccache keys on the command line, not on the CPU, so an object compiled
+      # with -march=native on one runner is served to the next, and a runner
+      # without that one's vector extensions dies on SIGILL. That took down 61
+      # of 99 unit tests on a PR whose code they never touched. v3 (AVX2 and
+      # FMA), not v2: every hosted runner has it, and without FMA the
+      # single-precision rounding moves -- surface_projector_test reads 2.6 ulp
+      # off at a 2-ulp tolerance -- so v3 keeps the numerics the native builds
+      # had.
       - name: Configure SEMSWS
         run: |
           cmake -B build \
@@ -205,6 +234,9 @@ jobs:
               -DHDF5_INCLUDE_DIRS="$HDF5_INCLUDE_DIRS" \
               -DHDF5_C_LIBRARIES="$HDF5_C_LIBRARY" \
               -DHDF5_LIBRARIES="$HDF5_C_LIBRARY" \
+              -DSEMSWS_BUILD_TESTS=ON \
+              -DSEM_BUILD_COUPLING_PROBES=ON \
+              -DCMAKE_CXX_FLAGS="-march=x86-64-v3" \
               -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build SEMSWS
@@ -214,3 +246,101 @@ jobs:
         run: |
           ls -la build/src/
           ./build/src/semsws --help || true
+
+      # -----------------------------------------------------------------
+      # Run the C++ unit suite. The configure step pins
+      # -DSEMSWS_BUILD_TESTS=ON deliberately. It is redundant today --
+      # CMakeLists.txt:30 already defaults the option to ON -- but this job
+      # is the only thing running ctest, and pinning it means the gate
+      # cannot quietly turn into a no-op if that default is ever flipped.
+      # So the build step above already compiled and linked every test
+      # binary -- the expensive part was paid whether or not anything ran
+      # them. Until this step existed the job could only fail on a compile
+      # or link error; a green tick meant nothing about behavior.
+      #
+      # Why ctest ONLY, and no pytest:
+      #   * test/ (solver) and driver/tests/ are pytest suites that launch
+      #     the real MPI binaries over generated meshes. They need a
+      #     multi-rank MPI job per case and run for the better part of an
+      #     hour -- far past what a hosted runner should carry on every
+      #     push.
+      #   * The ctest suite is self-contained, uses at most 4 ranks, and
+      #     finishes in minutes.
+      #   * So ctest is the per-push gate. The pytest suites run on the
+      #     nightly schedule and on workflow_dispatch, in the two steps after
+      #     this one -- except the driver suite, which needs no MPI and no
+      #     solver and runs in under a second, so it runs every time.
+      #
+      # Serial (-j is deliberately not passed): several tests are
+      # themselves 4-rank MPI jobs, and running those concurrently would
+      # oversubscribe a 4-CPU runner and turn timing into flakiness.
+      # -----------------------------------------------------------------
+      - name: Run ctest
+        env:
+          # Hosted runners have 4 CPUs; allow a 4-rank job to start even if
+          # OpenMPI counts fewer usable slots, and keep it off shared-memory
+          # copy paths that are unavailable in the runner's container.
+          OMPI_MCA_rmaps_base_oversubscribe: "yes"
+          OMPI_MCA_btl_vader_single_copy_mechanism: none
+        run: ctest --test-dir build --output-on-failure --timeout 900
+
+      # -----------------------------------------------------------------
+      # The forward driver's own suite: pure Python, no MPI, no solver, 198
+      # cases in under a second. There was never a cost argument for leaving
+      # it out -- it was left out with the suites that do cost something.
+      # -----------------------------------------------------------------
+      - name: Install Python test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest pytest-asyncio numpy pyyaml h5py
+          # The driver's tests import `semsws_driver`, so the package has to
+          # be on the path; editable keeps the checkout the source of truth.
+          python3 -m pip install -e ./driver
+
+      - name: Run the driver tests
+        run: python3 -m pytest driver/tests -q
+
+      # -----------------------------------------------------------------
+      # The solver suites: consistency, waveform and coupling. These launch
+      # the real binary over generated meshes, several of them as 4-rank MPI
+      # jobs, and take the better part of an hour on this machine. That is
+      # why they are not on every push -- but "not on every push" had become
+      # "never", and a suite nothing runs is a suite that decays. They run on
+      # the nightly schedule and whenever the workflow is dispatched by hand.
+      #
+      # `--build-dir build` is required: test/conftest.py defaults it to a
+      # path that is right for a different checkout layout.
+      #
+      # continue-on-error is deliberately NOT set. A red nightly is the
+      # signal; a nightly that cannot go red is the state this replaces.
+      # -----------------------------------------------------------------
+      # One step per suite, and the later ones run even when an earlier one
+      # failed (`!cancelled()`): a nightly that stops at the first red tells
+      # you less than one that reports all three, and these are slow enough
+      # that you do not want to learn about them one night at a time.
+      - name: Run the consistency suite
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        timeout-minutes: 150
+        working-directory: test
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "yes"
+          OMPI_MCA_btl_vader_single_copy_mechanism: none
+        run: python3 -m pytest consistency -q --build-dir ../build
+
+      - name: Run the waveform suite
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        timeout-minutes: 120
+        working-directory: test
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "yes"
+          OMPI_MCA_btl_vader_single_copy_mechanism: none
+        run: python3 -m pytest waveform -q --build-dir ../build
+
+      - name: Run the coupling suite
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        timeout-minutes: 120
+        working-directory: test
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "yes"
+          OMPI_MCA_btl_vader_single_copy_mechanism: none
+        run: python3 -m pytest coupling -q --build-dir ../build

@@ -1,10 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file export_model.cpp
  * @brief Materialize a YAML-described material once and write per-field BPs
  *
  * Reads a SEMSWS YAML config, loads the mesh and the material on its GLL
- * points, and writes vp.bp / vs.bp / rho.bp (plus qkappa.bp / qmu.bp when
- * attenuation is enabled) into an output directory.
+ * points, and writes one .bp per parameter into an output directory: vp, vs
+ * and rho for an isotropic solid, vp and rho for a fluid, and for an
+ * anisotropic solid its parameters by the names of its parameterization (the
+ * moduli c11 ... in Voigt form) and rho; plus qinv_kappa / qinv_mu when
+ * attenuation is enabled. The material is built as the run builds it, through
+ * the factory on the GLL rule of the order.
+ *
+ * A `material.type: coupled` model (2D or 3D) is written on the parent mesh, both
+ * sides in one file per parameter, vs zero in the fluid -- the layout the
+ * coupled FWI kernels are written in.
+ *
+ * The Q files hold 1/Q, not Q: that is the parameter the sensitivity kernel
+ * differentiates, so a model and its gradient are in the same units and
+ * update_model can step one with the other. See Q_PARAMETERISATION.md.
  *
  * Intended use: pre-pass before a multi-shot forward / FWI run when the
  * user-provided material is `format: grid` or `by_attribute_mixed` with a
@@ -13,7 +26,7 @@
  * concurrent ASCII grid reads.
  *
  * Usage:
- *   mpirun -np N ./semsws_export_model -config <config.yaml> -out <out_dir>
+ *   mpirun -np N ./semsws_export_model --config <config.yaml> --output-dir <out_dir>
  *
  * Notes on parallelism:
  *   - The BPs encode the writer-side `nprocs` and per-rank ne_local. Any
@@ -21,115 +34,82 @@
  *     number of MPI ranks as this export step (SEMSWS LoadFieldBP enforces).
  *   - The mesh partitioning is otherwise deterministic with MFEM's default
  *     partitioner, so per-rank ne_local matches automatically.
+ *   - A mesh with a build record (`<mesh>.plan`) is checked against the config
+ *     here as the run checks it, so a model is not exported onto a mesh the
+ *     run would refuse.
  */
 
 #include <mfem.hpp>
+#include "util/Directories.hpp"
+#include "material/MaterialFactory.hpp"
 #include "config/YamlConfig.hpp"
+#include "config/ConfigError.hpp"
 #include "config/ConfigLoaders.hpp"
+#include "integ/core/SEMGeometry.hpp"
 #include "config/ConfigTypes.hpp"
 #include "common/Types.hpp"
 #include "material/MaterialBase.hpp"
 #include "material/ElasticMaterialBase.hpp"
 #include "material/AcousticMaterialBase.hpp"
 #include "material/isotropic_acoustic/IsotropicAcousticMaterial.hpp"
-#include "material/isotropic_acoustic/IsotropicAcousticIO.hpp"
 #include "material/isotropic_elastic/IsotropicElasticMaterial.hpp"
-#include "material/isotropic_elastic/IsotropicElasticIO.hpp"
+#include "material/isotropic/IsotropicIO.hpp"
+#include "material/anisotropic_elastic/AnisotropicElasticMaterial.hpp"
+#include "coupling/CoupledSimulationFacade.hpp"
+#include "simulation/MeshRecordCheck.hpp"
+#include "material/ADIOS2IO.hpp"
+#include "ToolArgs.hpp"
+#include "ToolMain.hpp"
 
 #include <iostream>
+#include <map>
 #include <string>
-#include <sys/stat.h>
 
 using namespace mfem;
 using namespace SEM;
 
 namespace {
 
-void EnsureDir(const std::string& dir) {
-    // Create parent directories. Idempotent. No-op when dir already exists.
-    struct stat st {};
-    if (stat(dir.c_str(), &st) == 0) return;
-    // mkdir is enough for the leaf; callers should pass an absolute or
-    // pre-existing-parent path.
-    mkdir(dir.c_str(), 0755);
+/// An elastic material's parameters, whichever elastic it is.
+template <int Dim>
+void ExportSolid(const MaterialBase& material,
+                 const ExportSink<MaterialFieldT<Dim>>& sink) {
+    switch (material.GetType()) {
+        case MaterialType::AnisotropicElastic:
+            ExportFields(static_cast<const AnisotropicElasticMaterialT<Dim>&>(material), sink);
+            return;
+        case MaterialType::IsotropicElastic:
+            ExportFields(static_cast<const ElasticMaterialBaseT<Dim>&>(material), sink);
+            return;
+        default:
+            MFEM_ABORT("export of this solid material type is not implemented");
+    }
 }
 
 template<int Dim>
 int RunExport(const YamlConfig& config, const std::string& out_dir) {
-    int order = config.GetOrder();
+    // Before the mesh is read, as the run does it.
+    CheckMeshWasBuiltForThisRun(config, MPI_COMM_WORLD);
+    SemSpace space = LoadSemSpace(config, MPI_COMM_WORLD);
 
-    // --- Mesh ---
-    std::unique_ptr<ParMesh> pmesh(LoadParMesh(config, MPI_COMM_WORLD));
-    pmesh->SetCurvature(order, true, Dim, Ordering::byNODES);
-
-    // --- FES + GLL integration rule ---
-    H1_FECollection fec(order, Dim);
-    ParFiniteElementSpace fes(pmesh.get(), &fec);
-
-    IntegrationRules gll_rules(0, Quadrature1D::GaussLobatto);
-    const int exact = 2 * order - 1;
-    IntegrationRule ir_1d = gll_rules.Get(Geometry::SEGMENT, exact);
-    IntegrationRule ir;
-    if constexpr (Dim == 2) {
-        ir = IntegrationRule(ir_1d, ir_1d);
-    } else {
-        ir = IntegrationRule(ir_1d, ir_1d, ir_1d);
-    }
-
-    // --- Material ---
+    // Through the factory, as the solver builds it (ForwardSide::BuildMaterial).
     MaterialConfig mat_config = LoadMaterialConfig(config);
-    MaterialType mat_type = StringToMaterialType(mat_config.material_type);
-
-    std::unique_ptr<MaterialBase> material;
-    if constexpr (Dim == 2) {
-        if (mat_type == MaterialType::IsotropicElastic) {
-            material = IsotropicElasticMaterial::FromConfig(mat_config, fes, ir);
-        } else if (mat_type == MaterialType::IsotropicAcoustic) {
-            material = IsotropicAcousticMaterial::FromConfig(mat_config, fes, ir);
-        } else {
-            if (Mpi::Root()) {
-                std::cerr << "Error: unsupported material.type for export: "
-                          << mat_config.material_type << std::endl;
-            }
-            return 1;
-        }
-    } else {
-        if (mat_type == MaterialType::IsotropicElastic) {
-            material = IsotropicElasticMaterial3D::FromConfig(mat_config, fes, ir);
-        } else if (mat_type == MaterialType::IsotropicAcoustic) {
-            material = IsotropicAcousticMaterial3D::FromConfig(mat_config, fes, ir);
-        } else {
-            if (Mpi::Root()) {
-                std::cerr << "Error: unsupported material.type for export: "
-                          << mat_config.material_type << std::endl;
-            }
-            return 1;
-        }
-    }
+    const MaterialType mat_type = StringToMaterialType(mat_config.material_type);
+    std::unique_ptr<MaterialBase> material = SEM::material::CreateMaterial(
+        mat_config, *space.fes, GllTensorRule(Dim, space.order), Dim);
 
     // --- Output directory ---
     if (Mpi::Root()) {
-        EnsureDir(out_dir);
+        MakeDirectories(out_dir);
     }
     MPI_Barrier(MPI_COMM_WORLD);
 
-    // --- Dispatch to the matching ExportMaterialBP overload ---
     if (mat_type == MaterialType::IsotropicAcoustic) {
-        if constexpr (Dim == 2) {
-            const auto& m = static_cast<const AcousticMaterialBase2D&>(*material);
-            ExportAcousticMaterialBP(m, out_dir, "", MPI_COMM_WORLD);
-        } else {
-            const auto& m = static_cast<const AcousticMaterialBase3D&>(*material);
-            ExportAcousticMaterialBP(m, out_dir, "", MPI_COMM_WORLD);
-        }
+        ExportMaterialBP(static_cast<const AcousticMaterialBaseT<Dim>&>(*material),
+                         out_dir, MPI_COMM_WORLD);
     } else {
-        if constexpr (Dim == 2) {
-            const auto& m = static_cast<const ElasticMaterialBase2D&>(*material);
-            ExportElasticMaterialBP(m, out_dir, "", MPI_COMM_WORLD);
-        } else {
-            const auto& m = static_cast<const ElasticMaterialBase3D&>(*material);
-            ExportElasticMaterialBP(m, out_dir, "", MPI_COMM_WORLD);
-        }
+        ExportSolid<Dim>(*material,
+                         WriteFieldsBP<MaterialFieldT<Dim>>(out_dir, MPI_COMM_WORLD));
     }
 
     if (Mpi::Root()) {
@@ -138,49 +118,124 @@ int RunExport(const YamlConfig& config, const std::string& out_dir) {
     return 0;
 }
 
+// A coupled model, on the parent mesh. Each side's material is built on its
+// own submesh exactly as a coupled run builds it, and the parameters of the two
+// are laid into one field each through the submeshes' parent maps -- the layout
+// the coupled kernels are written in, so a model and its gradient are on one
+// mesh. vs is zero in the fluid. An attenuating solid's 1/Q goes out the same
+// way, zero (Q infinite) under the lossless water.
+template<int Dim>
+int RunExportCoupled(std::unique_ptr<YamlConfig> config,
+                     const std::string& out_dir) {
+    MPI_Comm comm = MPI_COMM_WORLD;
+    CoupledSimulationFacade<Dim> sim(comm);
+    sim.LoadConfig(std::move(config));
+    sim.SetupMaterials();
+    MFEM_VERIFY(!sim.FluidMaterial().HasAttenuation(),
+        "exporting a coupled model with an attenuating fluid is not "
+        "implemented; the coupled inversion takes attenuation in the solid only");
+
+    if (Mpi::Root()) MakeDirectories(out_dir);
+    MPI_Barrier(comm);
+
+    const int ne = sim.ParentMesh().GetNE();
+    const int ngll = sim.FluidComponents().Order() + 1;
+    // Parameters the fluid has given its part of, until the solid's is in.
+    std::map<std::string, MaterialFieldT<Dim>> open;
+    auto lay = [&](const std::string& name, const Vector& side, ParMesh& sub) {
+        MaterialFieldT<Dim>& out =
+            open.try_emplace(name, ne, ngll).first->second;
+        const int per = out.PointsPerElement();
+        const Array<int>& map = dynamic_cast<ParSubMesh&>(sub).GetParentElementIDMap();
+        MFEM_VERIFY(side.Size() == map.Size() * per, name << " has " << side.Size()
+                    << " values, the submesh " << map.Size() << " elements of "
+                    << per);
+        const real_t* src = side.HostRead();
+        real_t* dst = out.Data().HostReadWrite();
+        for (int e = 0; e < map.Size(); ++e) {
+            for (int q = 0; q < per; ++q) dst[map[e] * per + q] = src[e * per + q];
+        }
+    };
+    auto write = [&](const std::string& name, const std::string& quantity) {
+        SaveFieldBP(out_dir + "/" + name + ".bp", "data", open.at(name), comm, quantity);
+        open.erase(name);
+    };
+
+    ExportFields<Dim>(
+        static_cast<const AcousticMaterialBaseT<Dim>&>(sim.FluidMaterial()),
+        [&](const std::string& name, const std::string&, const MaterialFieldT<Dim>& f) {
+            lay(name, f.Data(), sim.FluidComponents().Mesh());
+        });
+    ExportSolid<Dim>(sim.SolidMaterial(),
+                     [&](const std::string& name, const std::string& quantity,
+                         const MaterialFieldT<Dim>& f) {
+                         lay(name, f.Data(), sim.SolidComponents().Mesh());
+                         write(name, quantity);
+                     });
+    // What only the fluid has: an anisotropic solid's rock has no vp.
+    while (!open.empty()) {
+        const std::string name = open.begin()->first;
+        write(name, name);
+    }
+
+    if (Mpi::Root()) {
+        std::cout << "[export_model] wrote coupled BP files to: " << out_dir
+                  << std::endl;
+    }
+    return 0;
+}
+
 }  // namespace
 
-int main(int argc, char* argv[]) {
+static int Main(int argc, char* argv[]) {
     Mpi::Init(argc, argv);
     Hypre::Init();
 
     std::string config_file;
     std::string out_dir;
-    OptionsParser args(argc, argv);
-    args.AddOption(&config_file, "-config", "--config",
-                   "Configuration file (YAML); same schema as the semsws binary");
-    args.AddOption(&out_dir, "-out", "--out-dir",
-                   "Output directory for vp.bp / vs.bp / rho.bp [/qkappa.bp / qmu.bp]");
-    args.Parse();
+    ToolArgs args("semsws_export_model", argc, argv);
+    args.Usage("Usage: mpirun -np N semsws_export_model --config <config.yaml> "
+               "--output-dir <dir>\n"
+               "  --config <yaml>      Configuration file (YAML); same "
+               "schema as the semsws binary\n"
+               "  --output-dir <dir>   Output directory, one <name>.bp per parameter:\n"
+               "                         isotropic solid    vp vs rho\n"
+               "                         fluid              vp rho\n"
+               "                         anisotropic solid  its parameters (c11 ... in\n"
+               "                                            Voigt form) and rho\n"
+               "                         coupled            vp vs rho on the whole mesh,\n"
+               "                                            vs zero in the fluid (an\n"
+               "                                            anisotropic solid's own\n"
+               "                                            parameters, and vp, rho)\n"
+               "                       plus qinv_kappa qinv_mu, holding 1/Q, with "
+               "attenuation\n"
+               "A run reads the files with the rank count that wrote them: export "
+               "with the N\nthe run will use.\n");
+    // -config and -out are the driver's spellings (semsws_driver preflight).
+    args.Add({"--config", "-config"}, config_file);
+    // -out is the forward driver's spelling and --out-dir the FWI driver's tests'.
+    args.Add({"--output-dir", "-out", "--out-dir"}, out_dir);
+    if (!args.Parse()) { return args.ExitCode(); }
 
-    if (!args.Good() || config_file.empty() || out_dir.empty()) {
-        if (Mpi::Root()) {
-            std::cout << "\nUsage: " << argv[0]
-                      << " -config <config.yaml> -out <out_dir>\n\n";
-            args.PrintUsage(std::cout);
-        }
-        return 1;
+    if (config_file.empty() || out_dir.empty()) {
+        return args.Fail("--config and --output-dir are required");
     }
 
-    std::unique_ptr<YamlConfig> config;
-    try {
-        config = std::make_unique<YamlConfig>(config_file);
-    } catch (const std::exception& e) {
-        if (Mpi::Root()) {
-            std::cerr << "Error reading config: " << e.what() << std::endl;
-        }
-        return 1;
-    }
-    if (!config->IsValid()) {
-        if (Mpi::Root()) {
-            std::cerr << "Error validating config: "
-                      << config->GetValidationError() << std::endl;
-        }
-        return 1;
+    auto config = std::make_unique<YamlConfig>(config_file);
+    SEM_CONFIG_REQUIRE(config->IsValid(),
+                       "Config error: " << config->GetValidationError());
+
+    if (config->GetMaterialType() == "coupled") {
+        return config->GetDimension() == 3 ? RunExportCoupled<3>(std::move(config), out_dir)
+                                           : RunExportCoupled<2>(std::move(config), out_dir);
     }
 
     int rc = (config->GetDimension() == 2)
                  ? RunExport<2>(*config, out_dir)
                  : RunExport<3>(*config, out_dir);
     return rc;
+}
+
+int main(int argc, char* argv[]) {
+    return SEM::RunToolMain(argc, argv, Main);
 }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SimulationComponents.hpp
  * @brief Core simulation components: mesh, FE spaces, and state vectors
@@ -95,8 +96,8 @@ public:
     const ParFiniteElementSpace& FES() const { return *fes_; }
 
     /// Get scalar FE space (for materials, etc.)
-    ParFiniteElementSpace& FESScalar() { return *fes_scalar_; }
-    const ParFiniteElementSpace& FESScalar() const { return *fes_scalar_; }
+    ParFiniteElementSpace& FESScalar() { return fes_scalar_ ? *fes_scalar_ : *fes_; }
+    const ParFiniteElementSpace& FESScalar() const { return fes_scalar_ ? *fes_scalar_ : *fes_; }
 
     /// Get FE collection
     const FiniteElementCollection& FECollection() const { return *fec_; }
@@ -148,12 +149,6 @@ public:
 
     /// Check if root process
     bool IsRoot() const { return rank_ == 0; }
-
-    /// Get number of local elements
-    int NumLocalElements() const { return mesh_ ? mesh_->GetNE() : 0; }
-
-    /// Get total DOFs (local)
-    int NumDOFs() const { return fes_ ? fes_->GetTrueVSize() : 0; }
 
     /// Get global DOFs (MPI collective)
     HYPRE_BigInt GlobalNumDOFs() const { return fes_ ? fes_->GlobalTrueVSize() : 0; }

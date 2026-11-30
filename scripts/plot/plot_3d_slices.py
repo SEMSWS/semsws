@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Plot 3D cross-sections using PyVista for proper 3D rendering.
 

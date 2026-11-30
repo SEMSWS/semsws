@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Manifest write/read round trip tests."""
 
 from __future__ import annotations
@@ -80,3 +81,30 @@ def test_utc_now_format():
     s = utc_now_iso()
     assert "T" in s
     assert s.endswith("+00:00")
+
+
+def test_the_manifest_brackets_the_run_it_records(tmp_path, monkeypatch):
+    """`started_at_utc` is when the run started, not when it was written.
+
+    `Manifest.begin()` was called after `submit` returned, so the top-level
+    pair described a zero-length interval at the end of the run while the
+    per-shot entries carried the real times -- consistent enough at a glance
+    to survive, and zero for anyone measuring what a scheduler change cost.
+    """
+    import datetime
+    from semsws_driver.core import manifest as manifest_mod
+
+    stamps = iter([
+        "2026-08-18T11:00:00+00:00",   # begin
+        "2026-08-18T11:40:00+00:00",   # finalize
+    ])
+    monkeypatch.setattr(manifest_mod, "utc_now_iso", lambda: next(stamps))
+
+    m = manifest_mod.Manifest.begin(semsws_binary=Path("/bin/semsws"))
+    m.finalize()
+
+    assert m.started_at_utc == "2026-08-18T11:00:00+00:00"
+    assert m.finished_at_utc == "2026-08-18T11:40:00+00:00"
+    started = datetime.datetime.fromisoformat(m.started_at_utc)
+    finished = datetime.datetime.fromisoformat(m.finished_at_utc)
+    assert (finished - started).total_seconds() == 2400.0

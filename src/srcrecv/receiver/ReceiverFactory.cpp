@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file ReceiverFactory.cpp
  * @brief ReceiverArray constructor, AddReceiver, Setup, FromConfig
@@ -9,57 +10,29 @@
 
 namespace SEM {
 
-// StringToReceiverType is now in common/Types.hpp (included via Receiver.hpp)
+// StringToReceiverType is in common/Types.hpp (included via Receiver.hpp)
 
 // =============================================================================
 // ReceiverArray - Construction and Setup
 // =============================================================================
 
 ReceiverArray::ReceiverArray(const ParFiniteElementSpace& fes,
-                             MPI_Comm* comm,
+                             MPI_Comm comm,
                              DomainType domain)
     : fes_(fes), comm_(comm), domain_(domain)
 {
-    MPI_Comm_rank(*comm_, &local_rank_);
-    MPI_Comm_size(*comm_, &num_procs_);
+    MPI_Comm_rank(comm_, &local_rank_);
+    MPI_Comm_size(comm_, &num_procs_);
     space_dim_ = fes_.GetParMesh()->SpaceDimension();
-}
-
-void ReceiverArray::LoadFromTextFile(const std::string& filepath, int nt, real_t dt) {
-    Init();
-    nt_ = nt;
-    dt_ = dt;
-
-    ParseTextFile(filepath);
-
-    // Assign global IDs to all receivers
-    int id = 0;
-    for (auto& entry : receivers_) {
-        for (auto& rec : entry.second) {
-            rec.SetId(id++);
-        }
-    }
-    num_total_ = id;
-
-    LocateReceivers();
-    PrecomputeInterpolation();  // Cache shape functions and DOFs for efficiency
-
-    // Allocate data storage only for local receivers
-    for (auto& entry : receivers_) {
-        for (auto& rec : entry.second) {
-            if (rec.IsLocal()) {
-                rec.AllocateDataStorage();
-            }
-        }
-    }
 }
 
 void ReceiverArray::AddReceiver(const std::string& name,
                                  const Vector& position,
                                  ReceiverType type,
-                                 real_t weight) {
+                                 real_t weight,
+                                 const real_t* height_above_boundary) {
     // Check domain type compatibility - filter incompatible types
-    bool is_solid_receiver = (static_cast<int>(type) < 10);
+    const bool is_solid_receiver = !IsAcousticReceiverType(type);
 
     if (domain_ == DomainType::Solid && !is_solid_receiver) {
         // Log filtered receiver (acoustic type in elastic simulation)
@@ -74,20 +47,35 @@ void ReceiverArray::AddReceiver(const std::string& name,
         return;  // Skip this receiver
     }
 
-    // Determine number of components
-    int ncomp = 1;
-    if (type == ReceiverType::Displacement ||
-        type == ReceiverType::Velocity ||
-        type == ReceiverType::Acceleration) {
-        ncomp = space_dim_;
-    } else if (type == ReceiverType::Gradient) {
-        ncomp = space_dim_ * space_dim_;
-    }
+    const int ncomp = ReceiverNumComponents(type, space_dim_);
 
     // Create receiver (nt_/dt_ will be set in Setup())
     ReceiverData rec(name, position, type, 1, 0.0, ncomp);
     rec.SetWeight(weight);
+    if (height_above_boundary != nullptr) {
+        rec.SetHeightAboveBoundary(*height_above_boundary);
+    }
 
+    receivers_[type].push_back(std::move(rec));
+    num_total_++;
+}
+
+void ReceiverArray::AddDasChannel(std::shared_ptr<const DasChannel> channel,
+                                  ReceiverType type) {
+    MFEM_VERIFY(channel && IsFibreReceiverType(type), "AddDasChannel: "
+                << ReceiverTypeToString(type) << " is not a fibre channel type");
+    // A fibre is strained by the solid it is laid in or on. A fluid has no
+    // shear strain to pass to it, and its unknown is a potential: there is no
+    // displacement here to difference.
+    MFEM_VERIFY(domain_ == DomainType::Solid, "DAS channel " << channel->name
+                << " is in a fluid domain: a fibre records the strain of the "
+                "solid around it. Lay it in or on the solid (relative_to: "
+                "seafloor or ground, with depth_below >= 0).");
+    Vector pos(space_dim_);
+    for (int d = 0; d < space_dim_; d++) { pos[d] = channel->position[d]; }
+    ReceiverData rec(channel->name, pos, type, 1, 0.0,
+                     ReceiverNumComponents(type, space_dim_));
+    rec.SetDas(std::move(channel));
     receivers_[type].push_back(std::move(rec));
     num_total_++;
 }
@@ -97,6 +85,12 @@ void ReceiverArray::Setup(int nt, real_t dt) {
 
     nt_ = nt;
     dt_ = dt;
+
+    // The packed buffers index the local receivers located below.
+    record_.clear();
+    record_ready_ = false;
+    parts_.clear();
+    parts_pending_ = false;
 
     // Assign global IDs to all receivers (before LocateReceivers)
     int id = 0;
@@ -121,6 +115,12 @@ void ReceiverArray::Setup(int nt, real_t dt) {
             rec.Resize(nt, dt);  // Update nt_ and dt_ in each receiver
             if (rec.IsLocal()) {
                 rec.AllocateDataStorage();
+            } else if (!rec.LocalPoints().empty()) {
+                // A part of a channel another rank owns: recorded here, kept
+                // apart from the traces, which only owners hold.
+                DenseMatrix& part = parts_[rec.Id()];
+                part.SetSize(nt, rec.NumComponents());
+                part = 0.0;
             }
         }
     }
@@ -142,17 +142,13 @@ void ReceiverArray::ResetData() {
             }
         }
     }
+    for (auto& [id, part] : parts_) { part = 0.0; }
+    parts_pending_ = false;
 
-    // Reset GPU recording buffers
-    // After FlushDeviceBuffer, both host and device are marked valid.
-    // RecordDevice uses ReadWrite() which doesn't invalidate host.
-    // So the next FlushDeviceBuffer's HostRead() returns stale host data
-    // instead of copying fresh device data. Fix: zero the buffer on device
-    // (which invalidates host via Write()), and reset position counters.
-    for (auto& [type, dd] : device_data_) {
-        dd.d_buffer = 0.0;  // Zeros on device (UseDevice is true), invalidates host
-        dd.current_pos = 0;
-        dd.start_step = 0;
+    // Samples still buffered belong to the run just discarded.
+    for (auto& [type, rb] : record_) {
+        rb.buffer = 0.0;
+        rb.filled = 0;
     }
 }
 
@@ -161,6 +157,10 @@ void ReceiverArray::Init() {
         entry.second.clear();
     }
     receivers_.clear();
+    record_.clear();
+    record_ready_ = false;
+    parts_.clear();
+    parts_pending_ = false;
     num_total_ = 0;
     output_sources_.clear();
 }
@@ -173,7 +173,7 @@ std::unique_ptr<ReceiverArray> ReceiverArray::FromConfig(
     const ReceiverConfig::Config& config,
     const ParFiniteElementSpace& fes,
     int nt, real_t dt,
-    MPI_Comm* comm,
+    MPI_Comm comm,
     DomainType domain) {
 
     auto array = std::make_unique<ReceiverArray>(fes, comm, domain);

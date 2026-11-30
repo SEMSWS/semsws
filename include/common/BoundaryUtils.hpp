@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file BoundaryUtils.hpp
  * @brief Utility functions for boundary handling
@@ -51,37 +52,6 @@ inline int ParseBoundarySide(const std::string& side, int dim) {
         if (side == "top") return 6;     // z = z_max
     }
     return -1;
-}
-
-/**
- * @brief Get boundary attribute name from attribute number
- *
- * Inverse of ParseBoundarySide.
- *
- * @param attr Boundary attribute number
- * @param dim Spatial dimension (2 or 3)
- * @return Side name, or empty string if invalid
- */
-inline std::string GetBoundarySideName(int attr, int dim) {
-    if (dim == 2) {
-        switch (attr) {
-            case 1: return "bottom";
-            case 2: return "right";
-            case 3: return "top";
-            case 4: return "left";
-        }
-    } else {
-        // 3D: matches MFEM MakeCartesian3D boundary attributes
-        switch (attr) {
-            case 1: return "bottom";  // z = z_min
-            case 2: return "front";   // y = y_min
-            case 3: return "right";   // x = x_max
-            case 4: return "back";    // y = y_max
-            case 5: return "left";    // x = x_min
-            case 6: return "top";     // z = z_max
-        }
-    }
-    return "";
 }
 
 /**

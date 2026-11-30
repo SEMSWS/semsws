@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """MpiDirectRunner: HPC-aware source-parallel runner that dispatches shots
 concurrently within an existing SLURM/PJM/PBS/LSF allocation.
 """
@@ -12,7 +13,9 @@ from typing import Optional, Sequence
 from .binding import BindingPolicy
 from .base import Runner, ShotResult, ShotTask
 from .local import _exec_shot
-from .resources import Allocation, ResourcePool, detect_allocation
+from .resources import (
+    Allocation, ResourcePool, detect_allocation, log_slot_assignment,
+)
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +29,7 @@ class MpiDirectRunner:
     max_concurrent_shots: int = 0   # 0 = use all carved slots
     device_kind: str = "cpu"        # "cpu" | "cuda" | "hip"
     numa_aware: bool = False
+    launcher: str = ""
     allocation_override: Optional[Allocation] = None
     # Scheduler override (e.g. "slurm" if auto-detect is fragile in your env).
     force_scheduler: Optional[str] = None
@@ -69,6 +73,7 @@ class MpiDirectRunner:
         async def _run_one(task: ShotTask) -> ShotResult:
             async with gate:
                 slot = await pool.acquire()
+                log_slot_assignment(log, task.shot_id, slot)
                 try:
                     return await _exec_shot(
                         task=task,
@@ -78,6 +83,7 @@ class MpiDirectRunner:
                         binary=self.semsws_binary,
                         cpus_per_rank=self.cpus_per_rank,
                         scheduler=alloc.scheduler,
+                        launcher=self.launcher,
                     )
                 finally:
                     await pool.release(slot)

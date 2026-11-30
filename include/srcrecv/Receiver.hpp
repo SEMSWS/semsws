@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file Receiver.hpp
  * @brief Modern receiver system for spectral element method
@@ -20,7 +21,9 @@
 
 #include <mfem.hpp>
 #include "common/Types.hpp"
+#include "srcrecv/DasFibre.hpp"
 #include "srcrecv/HDF5SourceReceiverWriter.hpp"
+#include "srcrecv/TraceBundle.hpp"
 #include <memory>
 #include <vector>
 #include <map>
@@ -36,7 +39,7 @@ namespace ReceiverConfig {
     struct Config;
 }
 
-// ReceiverType, DomainType and their conversion functions are now in common/Types.hpp
+// ReceiverType, DomainType and their conversion functions are in common/Types.hpp
 
 
 // =============================================================================
@@ -102,6 +105,19 @@ public:
     const Vector& Position() const { return position_; }
     const Vector& RefPosition() const { return ref_position_; }
 
+    /// How far above the boundary this station was asked to sit, when its
+    /// config named one. `Position()` is where it ended up; this is what was
+    /// asked for, and the two are not recoverable from each other -- an offset
+    /// computed from a placed position and applied again only returns the same
+    /// point. Written to the bundle so a later run can place it again, on this
+    /// mesh or another one.
+    real_t HeightAboveBoundary() const { return height_above_boundary_; }
+    bool HasHeightAboveBoundary() const { return has_height_above_boundary_; }
+    void SetHeightAboveBoundary(real_t h) {
+        height_above_boundary_ = h;
+        has_height_above_boundary_ = true;
+    }
+
     int NumTimeSteps() const { return nt_; }
     int NumComponents() const { return ncomp_; }
     real_t DeltaT() const { return dt_; }
@@ -139,21 +155,53 @@ public:
     void CacheInterpolation(const Vector& shape, const Array<int>& vdofs);
 
     // -------------------------------------------------------------------------
+    // A DAS channel (receivers.das): a gauge, not a point
+    // -------------------------------------------------------------------------
+
+    /// The channel's gauge and operator; null for a station.
+    const DasChannel* Das() const { return das_.get(); }
+    void SetDas(std::shared_ptr<const DasChannel> das) { das_ = std::move(das); }
+
+    /// The ranks other than the owner that hold some of the gauge's points.
+    /// Each records its part of the channel; ReceiverArray::Save adds the
+    /// parts into the owner's trace.
+    const std::vector<int>& PartRanks() const { return part_ranks_; }
+    void SetPartRanks(std::vector<int> ranks) { part_ranks_ = std::move(ranks); }
+
+    /// The gauge points this rank holds: index into Das()->points, element,
+    /// and reference coordinates (space_dim each).
+    struct LocalPoint { int index; int elem; real_t ref[3]; };
+    const std::vector<LocalPoint>& LocalPoints() const { return local_points_; }
+    void SetLocalPoints(std::vector<LocalPoint> p) { local_points_ = std::move(p); }
+
+    /// This rank's part of a channel as field indices and weights:
+    /// sample = sum_j field[vdofs[j]] * weights[j].
+    const std::vector<int>& TermVDofs() const { return term_vdofs_; }
+    const std::vector<real_t>& TermWeights() const { return term_weights_; }
+    void CacheTerms(std::vector<int> vdofs, std::vector<real_t> weights) {
+        term_vdofs_ = std::move(vdofs);
+        term_weights_ = std::move(weights);
+    }
+
+    // -------------------------------------------------------------------------
     // Weight for inversion
     // -------------------------------------------------------------------------
 
-    const DenseMatrix& Weight() const { return weight_; }
-    DenseMatrix& Weight() { return weight_; }
-    void SetWeight(real_t w);
-    void SetWeight(const DenseMatrix& w);
+    /// The station's weight: the config's, or 0 for one an inversion's data
+    /// weigh to zero throughout (AdjointSide), which nothing it records reaches.
+    real_t Weight() const { return weight_; }
+    void SetWeight(real_t w) { weight_ = w; }
 
 private:
     std::string name_;
     Vector position_;
     Vector ref_position_;
+
+    /// See HeightAboveBoundary(). Unset unless the config named a boundary.
+    real_t height_above_boundary_ = 0.0;
+    bool   has_height_above_boundary_ = false;
     ReceiverType type_;
     DenseMatrix data_;    // [nt x ncomp]
-    DenseMatrix weight_;  // [nt x ncomp] for inversion
 
     int nt_ = 0;
     int ncomp_ = 0;
@@ -162,11 +210,18 @@ private:
     int owner_rank_ = -1;
     bool is_local_ = false;
     int id_ = -1;  // Global receiver ID
-    real_t initial_weight_ = 1.0;  // Scalar weight (applied when data is allocated)
+    real_t weight_ = 1.0;
 
     // Cached interpolation data (computed once, used every time step)
     Vector cached_shape_;      // Shape function values at ref_position_
     Array<int> cached_vdofs_;  // Element DOF indices
+
+    // A DAS channel's gauge, and this rank's part of it
+    std::shared_ptr<const DasChannel> das_;
+    std::vector<int> part_ranks_;
+    std::vector<LocalPoint> local_points_;
+    std::vector<int> term_vdofs_;
+    std::vector<real_t> term_weights_;
 };
 
 
@@ -189,7 +244,7 @@ public:
      * @param domain Domain type (Solid or Fluid)
      */
     ReceiverArray(const ParFiniteElementSpace& fes,
-                  MPI_Comm* comm,
+                  MPI_Comm comm,
                   DomainType domain);
 
     // -------------------------------------------------------------------------
@@ -210,25 +265,9 @@ public:
         const ReceiverConfig::Config& config,
         const ParFiniteElementSpace& fes,
         int nt, real_t dt,
-        MPI_Comm* comm,
+        MPI_Comm comm,
         DomainType domain = DomainType::Solid);
 
-    // -------------------------------------------------------------------------
-    // Setup from files
-    // -------------------------------------------------------------------------
-
-    /**
-     * @brief Load receivers from text file
-     * @param filepath Path to receiver file
-     * @param nt Number of time steps
-     * @param dt Time step
-     *
-     * File format:
-     *   num_receivers
-     *   type name x y [weight]  (2D)
-     *   type name x y z         (3D)
-     */
-    void LoadFromTextFile(const std::string& filepath, int nt, real_t dt);
 
     // -------------------------------------------------------------------------
     // Programmatic setup (no file needed)
@@ -240,13 +279,36 @@ public:
      * @param position Physical position (2D or 3D)
      * @param type Measurement type
      * @param weight Optional weight (default 1.0)
+     * @param height_above_boundary What the config asked for, when it named a
+     *        boundary to measure from; null when it named none. Carried so the
+     *        bundle can record it -- see ReceiverData::HeightAboveBoundary.
      *
      * Call Setup() after adding all receivers to finalize.
      */
     void AddReceiver(const std::string& name,
                      const Vector& position,
                      ReceiverType type,
-                     real_t weight = 1.0);
+                     real_t weight = 1.0,
+                     const real_t* height_above_boundary = nullptr);
+
+    /**
+     * @brief Add one DAS channel: a gauge along a fibre, recorded as
+     *        @a type (DasStrain or DasStrainRate). Solid domains only.
+     *
+     * A channel with a gauge point outside this array's mesh is dropped and
+     * listed (SaveFilteredLog), as a station outside the mesh is; one whose
+     * gauge reaches the water of a coupled run is refused (SetFluidSideMesh).
+     */
+    void AddDasChannel(std::shared_ptr<const DasChannel> channel, ReceiverType type);
+
+    /**
+     * @brief The whole mesh of a coupled run, whose fluid lies outside this
+     *        (solid) array's mesh. A DAS gauge point this mesh does not hold
+     *        and that mesh does is in the water, and Setup() refuses it with
+     *        the reason; one that neither holds is outside the model, and its
+     *        channel is dropped and listed as a station outside the mesh is.
+     */
+    void SetFluidSideMesh(mfem::ParMesh* whole) { fluid_side_ = whole; }
 
     /**
      * @brief Finalize receiver setup after AddReceiver() calls
@@ -260,6 +322,19 @@ public:
      * physically inside it.
      */
     void Setup(int nt, real_t dt);
+
+    /**
+     * @brief Record in SI from a run solved in scaled units
+     *        (simulation.scaling): displacement-like samples are multiplied by
+     *        `field_unit`, their first and second time derivatives by
+     *        field_unit / time_unit and field_unit / time_unit^2. Powers of
+     *        two, so the samples are the ones an unscaled run records.
+     */
+    void SetUnits(real_t field_unit, real_t time_unit) {
+        unit_[0] = field_unit;
+        unit_[1] = field_unit / time_unit;
+        unit_[2] = field_unit / (time_unit * time_unit);
+    }
 
     // -------------------------------------------------------------------------
     // Field registration
@@ -280,15 +355,45 @@ public:
     // -------------------------------------------------------------------------
 
     /**
-     * @brief Record data at time step (auto-detect dimension and device)
-     * @param step Current time step
-     * @param buffer_steps GPU buffer size (0 = all steps, ignored on CPU)
+     * @brief Sample every local receiver at time step `step`
+     * @param step Time step the fields are at, 0 <= step < nt; any order, so
+     *        a recording that starts at a non-zero step lands where it belongs
+     * @param buffer_steps Steps held on the device between copies to the host
+     *        (0 = all steps). Host runs copy after every step, so the traces
+     *        are current when Record returns and there is nothing to buffer.
+     *
+     * One packed pass per receiver type -- a single mfem::forall over all
+     * local receiver components, the same code on host and device. Public
+     * because it launches that forall (nvcc).
      */
     void Record(int step, int buffer_steps = 0);
 
     // -------------------------------------------------------------------------
     // Output
     // -------------------------------------------------------------------------
+
+    /**
+     * @brief Write vector traces in the local up/north/east triad.
+     *
+     * Seismograms are reported as vertical, north and east, not as components
+     * of whatever Cartesian frame the mesh happens to use, so a spherical run
+     * is unreadable against real data without this. The rotation happens at
+     * output; the recorded data itself stays in the solver's frame.
+     *
+     * "Up" is the geocentric radial direction, matching SPECFEM. It is not
+     * quite the local vertical a plumb line would give on an ellipsoid, and
+     * SPECFEM's own sources note that the distinction is arguable; what
+     * matters is that the two codes make the same choice, so their
+     * seismograms can be compared component by component.
+     *
+     * Three-dimensional vector traces only. Scalars have no orientation, and
+     * a two-dimensional run has no north.
+     *
+     * ASCII and HDF5 are rotated; HDF5 also records the frame on each vector
+     * channel (`@frame`). SU is not, and the config refuses the pair.
+     */
+    void SetOutputFrameZNE(bool zne) { output_zne_ = zne; }
+    bool OutputFrameIsZNE() const { return output_zne_; }
 
     /**
      * @brief Set output configuration for Save()
@@ -316,6 +421,11 @@ public:
      */
     void SetOutputSourceContext(std::vector<HDF5SourceWriteEntry> sources);
 
+    /// Write the HDF5 records on this grid (an observation file's: its t0,
+    /// dt and sample count) rather than the run's, resampled band-limited;
+    /// unset, the run's grid.
+    void SetOutputGrid(real_t t0, real_t dt, int n) { out_t0_ = t0; out_dt_ = dt; out_n_ = n; }
+
     /// Set the input shot_id used for the internal `/shots/<NNNN>/` group key
     /// in HDF5 output. Defaults to 0 if never called.
     void SetShotId(int id) { shot_id_ = id; }
@@ -330,6 +440,17 @@ public:
               const Vector* source_pos = nullptr);
 
     /**
+     * @brief Add each DAS channel's parts, recorded on the ranks that hold
+     *        some of its gauge, into its owner's trace. Collective.
+     *
+     * A gauge can cross a partition boundary, and the displacement at a point
+     * is only on the rank that holds it, so each rank records the part of the
+     * channel its points give and the parts are added once, after the run,
+     * point to point. Save() calls it; a no-op once the parts are in.
+     */
+    void SumChannelParts();
+
+    /**
      * @brief Save to text files
      * @param outdir Output directory
      * @param source_id Source identifier
@@ -338,37 +459,6 @@ public:
     void SaveToTextFiles(const std::string& outdir,
                          int source_id,
                          real_t t0 = 0.0);
-
-    /**
-     * @brief Save to HDF5 file
-     * @param outdir Output directory
-     * @param filename Base filename
-     * @param source_id Source identifier
-     * @param overwrite Overwrite existing file
-     * @param t0 Start time offset
-     */
-    void SaveToHDF5(const std::string& outdir,
-                    const std::string& filename,
-                    int source_id,
-                    bool overwrite = true,
-                    real_t t0 = 0.0);
-
-    /**
-     * @brief Save to Seismic Unix (SU) format files
-     * @param outdir Output directory
-     * @param filename Base filename (e.g., "seismo")
-     * @param source_id Source identifier
-     * @param t0 Start time offset
-     * @param source_pos Source position (optional, sets sx/sy/offset headers)
-     *
-     * Writes one .su file per ReceiverType per component.
-     * Each trace in the file corresponds to one receiver.
-     */
-    void SaveToSU(const std::string& outdir,
-                  const std::string& filename,
-                  int source_id,
-                  real_t t0 = 0.0,
-                  const Vector* source_pos = nullptr);
 
     // -------------------------------------------------------------------------
     // Query
@@ -384,6 +474,22 @@ public:
     std::map<ReceiverType, std::vector<ReceiverData>>& GetAllReceivers();
     const std::map<ReceiverType, std::vector<ReceiverData>>& GetAllReceivers() const;
 
+    /**
+     * @brief The traces this rank asks for, from the ranks that own them.
+     *
+     * Collective on the array's communicator, every rank calling with the same
+     * `type`; `want` is this rank's own list (ids of this array, possibly
+     * empty, duplicates ignored). Each owner sends only what was asked of it,
+     * point to point, so nothing is replicated that no rank needs -- the
+     * exchange a cross-correlation pair split across ranks uses, and output
+     * gathering (rank 0 asks for all). Leaves the receivers untouched; see
+     * TraceBundle.hpp for the layout and the reasoning.
+     */
+    TraceBundle ExchangeTraces(ReceiverType type, const std::vector<int>& want) const;
+
+    /// Every receiver id of one type, local or not, the same on every rank.
+    std::vector<int> Ids(ReceiverType type) const;
+
     // -------------------------------------------------------------------------
     // Reset
     // -------------------------------------------------------------------------
@@ -395,37 +501,83 @@ public:
     void Init();
 
     // -------------------------------------------------------------------------
-    // GPU Recording (public for CUDA extended lambda compatibility)
+    // Recording buffers
     // -------------------------------------------------------------------------
 
-    /// Record on GPU (called from Record() when device is enabled)
-    void RecordDevice(int step, int max_buffer_steps);
-
-    /// Flush all GPU buffers to host
+    /// Move every buffered sample into the traces (a no-op on the host, where
+    /// Record leaves nothing buffered). Call before reading Data() on a device.
     void FlushDeviceBuffer();
 
     /**
-     * @brief Initialize GPU recording buffers
-     * @param max_buffer_steps Buffer size in time steps (0 = buffer all steps)
+     * @brief Build the packed recording buffers ahead of the first Record
+     * @param max_buffer_steps Steps held on the device (0 = all steps)
      *
-     * Must be called before RecordDevice(). Initializes device_data_ with
-     * shape functions, DOF indices, and recording buffers.
+     * Optional: Record builds them itself on first use. Calling it at setup
+     * puts the allocation there rather than in the time loop.
      */
     void DeviceInit(int max_buffer_steps = 0);
 
 private:
     void LocateReceivers();
+    void RefuseDasPointsInTheFluid(const std::vector<int>& first,
+                                   const Array<unsigned int>& code,
+                                   const Vector& points);
+    void LocateDasChannel(ReceiverData& rec, int first, int n,
+                          const Array<unsigned int>& elem,
+                          const Array<unsigned int>& code,
+                          const Array<unsigned int>& proc,
+                          const Vector& ref);
     void PrecomputeInterpolation();  // Cache shape functions and DOFs
-    void GatherData();  // MPI reduction for output
 
-    void Record2D(int step);
-    void Record3D(int step);
-    void InitDeviceRecording(int max_buffer_steps);
-    void FlushDeviceBufferForType(ReceiverType type);
+    /// Every trace of every type, by type: on rank 0 all of them, elsewhere
+    /// none. Collective. A separate value, so rank 0 holds the gathered set
+    /// only while Save() writes it, and the receivers it does not own stay
+    /// without storage (TraceBundle.hpp).
+    using GatheredTraces = std::map<ReceiverType, TraceBundle>;
+    GatheredTraces GatherTraces() const;
 
-    void ParseTextFile(const std::string& filepath);
-    void RecordSingleReceiver2D(ReceiverData& rec, int step);
-    void RecordSingleReceiver3D(ReceiverData& rec, int step);
+    /**
+     * @brief Save to HDF5 file
+     * @param traces Every trace, on rank 0 (GatherTraces)
+     * @param outdir Output directory
+     * @param filename Base filename
+     * @param source_id Source identifier
+     * @param overwrite Overwrite existing file
+     * @param t0 Start time offset
+     */
+    void SaveToHDF5(const GatheredTraces& traces,
+                    const std::string& outdir,
+                    const std::string& filename,
+                    int source_id,
+                    bool overwrite = true,
+                    real_t t0 = 0.0);
+
+    /**
+     * @brief Save to Seismic Unix (SU) format files
+     * @param traces Every trace, on rank 0 (GatherTraces)
+     * @param outdir Output directory
+     * @param filename Base filename (e.g., "seismo")
+     * @param source_id Source identifier
+     * @param t0 Start time offset
+     * @param source_pos Source position (optional, sets sx/sy/offset headers)
+     *
+     * Writes one .su file per ReceiverType per component.
+     * Each trace in the file corresponds to one receiver.
+     */
+    void SaveToSU(const GatheredTraces& traces,
+                  const std::string& outdir,
+                  const std::string& filename,
+                  int source_id,
+                  real_t t0 = 0.0,
+                  const Vector* source_pos = nullptr);
+
+    struct RecordBuffer;
+    void InitRecording(int max_buffer_steps);
+    void CacheDasTerms(ReceiverData& rec);
+    void PolishReference(int elem, const real_t* target, IntegrationPoint& ip) const;
+    void FlushRecordBuffer(ReceiverType type, RecordBuffer& rb);
+    ParGridFunction* RecordedField(ReceiverType type, real_t& unit) const;
+
     std::string GetSingleTraceName(const std::string& outdir,
                                    const ReceiverData& rec,
                                    int comp, int source_id) const;
@@ -435,8 +587,10 @@ private:
                               int comp, int source_id) const;
 
     const ParFiniteElementSpace& fes_;
-    MPI_Comm* comm_;
+    MPI_Comm comm_;
     DomainType domain_;
+    bool output_zne_ = false;
+    mfem::ParMesh* fluid_side_ = nullptr;
     int local_rank_;
     int num_procs_;
     int space_dim_;
@@ -448,6 +602,9 @@ private:
     ParGridFunction* u_ = nullptr;
     ParGridFunction* udot_ = nullptr;
     ParGridFunction* udot2_ = nullptr;
+
+    // SI units of u, udot, udot2 (SetUnits); 1 for an unscaled run
+    real_t unit_[3] = {1.0, 1.0, 1.0};
 
     // Time parameters
     int nt_ = 0;
@@ -467,23 +624,39 @@ private:
     // single-shot pipelines.
     int shot_id_ = 0;
 
+    // The grid the HDF5 records are written on (SetOutputGrid); out_n_ 0: the run's.
+    real_t out_t0_ = 0.0;
+    real_t out_dt_ = 0.0;
+    int out_n_ = 0;
+
     // -------------------------------------------------------------------------
-    // GPU Recording Data (per ReceiverType)
+    // Recording buffers (per ReceiverType), packed over the local receivers
+    // in receivers_[type] order
     // -------------------------------------------------------------------------
-    struct DeviceReceiverData {
-        Vector d_shape;           ///< Shape functions [total_ndof]
-        Array<int> d_vdofs;       ///< DOF indices [total_ndof * ncomp]
-        Array<int> d_offsets;     ///< Receiver offsets [num_local + 1]
-        Vector d_buffer;          ///< Recording buffer [num_local * buffer_steps * ncomp]
-        int num_local = 0;        ///< Number of local receivers
-        int total_ndof = 0;       ///< Total DOFs for all local receivers
-        int ncomp = 0;            ///< Components (1 for pressure, space_dim for others)
-        int buffer_steps = 0;     ///< Actual buffer size in steps
-        int current_pos = 0;      ///< Current position in buffer
-        int start_step = 0;       ///< First step in current buffer
-        bool initialized = false; ///< Initialization flag
+    //
+    // Each sample column i (receiver r = i / ncomp, component c = i % ncomp)
+    // is sum_j field[vdofs[j]] * weights[j] over j in [offsets[i],
+    // offsets[i+1]): a station's shape values against one component's dofs,
+    // or a DAS channel's terms.
+    struct RecordBuffer {
+        Vector weights;           ///< Term weights, negated for PS
+        Array<int> vdofs;         ///< Field index of each term
+        Array<int> offsets;       ///< Column i's terms at [offsets[i], offsets[i+1])
+        Vector buffer;            ///< Samples [depth][num_local * ncomp]
+        std::vector<int> steps;   ///< The step each filled slot holds [depth]
+        std::vector<DenseMatrix*> traces;  ///< Where row r of a slot goes
+        int num_local = 0;        ///< Receivers of this type recorded here
+        int ncomp = 0;            ///< Components per receiver
+        int depth = 0;            ///< Slots in buffer
+        int filled = 0;           ///< Slots holding samples not yet in the traces
     };
-    std::map<ReceiverType, DeviceReceiverData> device_data_;
+    std::map<ReceiverType, RecordBuffer> record_;
+    bool record_ready_ = false;
+
+    /// The parts of DAS channels this rank records and does not own, by id.
+    std::map<int, DenseMatrix> parts_;
+    /// Parts recorded since they were last added to their owners' traces.
+    bool parts_pending_ = false;
 
     // Filtered receivers log (incompatible domain types)
     struct FilteredEntry {
@@ -499,6 +672,16 @@ public:
 
     /// Save filtered receivers to text file
     void SaveFilteredLog(const std::string& filepath) const;
+
+    /**
+     * @brief Say on stdout how many receivers were dropped, and where to look.
+     *
+     * The log file has always been written; nothing pointed at it. A station
+     * that lands outside the mesh is removed and the run goes on, so the only
+     * evidence was a file whose existence you had to already know about.
+     * Prints nothing when nothing was dropped, and only from rank 0.
+     */
+    void ReportFilteredReceivers(const std::string& filepath) const;
 
     /// Check if any receivers were filtered
     bool HasFilteredReceivers() const { return !filtered_log_.empty(); }

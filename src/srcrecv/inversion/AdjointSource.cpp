@@ -1,332 +1,292 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file AdjointSource.cpp
  * @brief Adjoint source construction for FWI
  */
 
 #include "srcrecv/AdjointSource.hpp"
+#include "CCPairMisfit.hpp"
+
+#include <algorithm>
 #include <cmath>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
 
 namespace SEM {
 
 AdjointSource::AdjointSource(ParFiniteElementSpace* fes, MPI_Comm comm,
                              DomainType domain,
                              const std::string& misfit_type)
-    : fes_(fes), comm_(comm), domain_(domain), misfit_type_(misfit_type) {}
+    : fes_(fes), comm_(comm), misfit_type_(misfit_type),
+      misfit_(CreateMisfit(misfit_type, options_, comm, domain)) {}
+
+AdjointSource::~AdjointSource() = default;
+
+void AdjointSource::SetAdjointTaper(bool enabled, real_t fraction) {
+    MFEM_VERIFY(fraction >= real_t(0) && fraction < real_t(0.5),
+                "AdjointSource: adjoint taper fraction must be in [0, 0.5), got "
+                << fraction);
+    options_.taper_enabled = enabled;
+    options_.taper_fraction = fraction;
+}
+
+void AdjointSource::SetMisfitScale(double scale) {
+    MFEM_VERIFY(std::isfinite(scale) && scale > 0,
+        "AdjointSource: misfit_scale must be positive and finite, got " << scale);
+    options_.scale = scale;
+}
+
+void AdjointSource::SetEnergyFloor(real_t rel) {
+    MFEM_VERIFY(rel >= real_t(0) && rel < real_t(1),
+                "energy_floor_rel must be in [0, 1), got " << rel);
+    options_.energy_floor_rel = rel;
+}
+
+void AdjointSource::SetVanRossum(real_t tau, bool polarity_split, bool self_normalize,
+                                 real_t amplitude_weight, bool per_window) {
+    MFEM_VERIFY(tau > real_t(0), "vanrossum_tau must be positive");
+    MFEM_VERIFY(amplitude_weight >= real_t(0),
+                "vanrossum_amplitude_weight must be non-negative");
+    options_.vanrossum_tau = tau;
+    options_.vanrossum_split = polarity_split;
+    options_.vanrossum_self = self_normalize;
+    options_.vanrossum_amp_weight = amplitude_weight;
+    options_.vanrossum_per_window = per_window;
+}
+
+void AdjointSource::SetCCPairNormalize(bool on) {
+    MFEM_VERIFY(!on || misfit_type_ == "cc_pair",
+        "AdjointSource: cc_pair_normalize is cc_pair's, not '" << misfit_type_ << "'s");
+    options_.cc_normalize = on;
+}
+
+void AdjointSource::SetTypeScale(ReceiverType type, real_t scale) {
+    MFEM_VERIFY(misfit_->TakesTypeScale() || scale == real_t(1),
+        "AdjointSource: a per-type data weight is defined for l2_waveform "
+        "only, not for '" << misfit_type_ << "'");
+    MFEM_VERIFY(std::isfinite(scale) && scale > 0,
+        "AdjointSource: a data-type weight must be positive and finite, got "
+        << scale);
+    options_.type_scale[type] = scale;
+}
 
 void AdjointSource::SetObservedData(const ObservedData& observed) {
     observed_ = &observed;
+    misfit_->SetObserved(observed);
 }
 
+void AdjointSource::SetCCObservedData(const CCObservedData& cc, bool split_by_domain) {
+    misfit_->SetCCObserved(cc, split_by_domain);
+}
+
+CCPairMisfit& AdjointSource::CC() const {
+    auto* cc = dynamic_cast<CCPairMisfit*>(misfit_.get());
+    MFEM_VERIFY(cc, "AdjointSource: misfit_type '" << misfit_type_ << "' has no pairs");
+    return *cc;
+}
+
+void AdjointSource::SetCCPeer(const ReceiverArray* background,
+                              const ReceiverArray* born) {
+    CC().SetPeer(background, born);
+}
+
+void AdjointSource::CheckCCObserved() const { CC().CheckObserved(); }
+
+const std::vector<std::vector<real_t>>& AdjointSource::CCResiduals() const {
+    return CC().Residuals();
+}
+
+bool AdjointSource::CCCounted(int m) const { return CC().Counted(m); }
+
 // =============================================================================
-// Create forward receivers at observed data positions
+// Forward receivers at the misfit's points
 // =============================================================================
 
 std::unique_ptr<ReceiverArray> AdjointSource::CreateForwardReceivers(
-    const ParFiniteElementSpace& fes, MPI_Comm* comm,
+    const ParFiniteElementSpace& fes, MPI_Comm comm,
     DomainType domain, int nt, real_t dt) {
-
-    MFEM_VERIFY(observed_, "ObservedData not set before CreateForwardReceivers()");
-
     auto receivers = std::make_unique<ReceiverArray>(fes, comm, domain);
-
-    const auto& obs_receivers = observed_->GetReceivers();
-    for (const auto& obs : obs_receivers) {
-        // obs.name is "<receiver>/<channel>" (slash); use the receiver-only
-        // form so HDF5 group names don't get parsed as paths.
-        receivers->AddReceiver(obs.source_receiver, obs.position, obs.type);
+    for (const auto& p : misfit_->Points()) {
+        if (p.das) {
+            receivers->AddDasChannel(p.das, p.channel);
+        } else {
+            receivers->AddReceiver(p.name, p.position, p.channel);
+        }
     }
-
     receivers->Setup(nt, dt);
     return receivers;
 }
 
 // =============================================================================
-// Compute residual and misfit (local receivers only).
-//
-// Each ObservedReceiver holds one physical receiver × channel with ncomp
-// components as columns of `data`/`weight`. Pair observed with synthetic
-// by (name, type) for 1:1 matching:
-//
-//   - Each synthetic ReceiverData has Data() shape (nt, ncomp_syn) where
-//     ncomp_syn matches ReceiverArray::AddReceiver's rule (1 for scalar,
-//     space_dim for vector channels). We require ncomp_obs == ncomp_syn.
-//
-//   - L2 misfit: independent per-component residual sum
-//         J = 0.5 Σ_c Σ_t (obs_c - syn_c)² · w_c · dt
-//
-//   - Normalized-correlation misfit (vector joint form):
-//         ‖s‖² = Σ_{c,t} s_c²·w·dt,  ‖o‖² = Σ_{c,t} o_c²·w·dt
-//         J = 0.5 Σ_{c,t} (s_c/‖s‖ − o_c/‖o‖)² · w · dt  =  1 − NCC
-//     Degenerates to the original scalar NCC when ncomp == 1, so acoustic
-//     PS behavior is bitwise unchanged.
+// Residuals
 // =============================================================================
 
-namespace {
-// Build (name,type) → ReceiverData* lookup so obs can find its synthetic
-// counterpart without relying on iteration-order coincidences.
-std::map<std::pair<std::string, ReceiverType>, const ReceiverData*>
-BuildSynMap(const std::map<ReceiverType, std::vector<ReceiverData>>& all_recv) {
-    std::map<std::pair<std::string, ReceiverType>, const ReceiverData*> m;
-    for (const auto& entry : all_recv) {
-        for (const auto& rd : entry.second) {
-            m[{rd.Name(), entry.first}] = &rd;
-        }
-    }
-    return m;
-}
-}  // namespace
-
-real_t AdjointSource::ComputeResidual(const ReceiverArray& receivers) {
-    MFEM_VERIFY(observed_, "ObservedData not set before ComputeResidual()");
-
-    const auto& obs_list = observed_->GetReceivers();
-    const auto syn_map = BuildSynMap(receivers.GetAllReceivers());
-
-    int nobs = static_cast<int>(obs_list.size());
-    residuals_.resize(nobs);
-    if (misfit_type_ == "normalized_correlation") synthetics_.resize(nobs);
-
-    real_t local_misfit = 0.0;
-    // Diagnostic-only: ½·Σ_t Σ_c (obs−syn)²·w·dt, accumulated in parallel
-    // for ALL misfit kinds. Surfaced via L2MisfitValue() for logging.
-    real_t local_l2_misfit = 0.0;
-
-    for (int i = 0; i < nobs; ++i) {
-        const auto& obs = obs_list[i];
-
-        if (!obs.is_local) {
-            residuals_[i].SetSize(0, 0);
-            if (misfit_type_ == "normalized_correlation") {
-                synthetics_[i].SetSize(0, 0);
-            }
-            continue;
-        }
-
-        // Match by physical-receiver name (no channel suffix) so it composes
-        // with HDF5 group naming and CreateForwardReceivers' AddReceiver call.
-        auto it = syn_map.find({obs.source_receiver, obs.type});
-        MFEM_VERIFY(it != syn_map.end(),
-            "AdjointSource::ComputeResidual: no synthetic receiver matching "
-            << obs.source_receiver);
-        const ReceiverData& syn = *it->second;
-        const int nt = obs.num_samples;
-        const int ncomp = obs.ncomp;
-
-        MFEM_VERIFY(syn.Data().Height() >= nt,
-            "Synthetic data has fewer samples than observed at "
-            << obs.name);
-        MFEM_VERIFY(syn.Data().Width() == ncomp,
-            "Synthetic ncomp (" << syn.Data().Width() << ") != observed ncomp ("
-            << ncomp << ") at " << obs.name);
-
-        residuals_[i].SetSize(nt, ncomp);
-        if (misfit_type_ == "normalized_correlation") {
-            synthetics_[i].SetSize(nt, ncomp);
-        }
-
-        if (misfit_type_ == "l2_waveform") {
-            // Per-component L2: J = 0.5 Σ_c Σ_t (obs_c − syn_c)² · w_c · dt
-            for (int c = 0; c < ncomp; ++c) {
-                for (int t = 0; t < nt; ++t) {
-                    real_t r_t = obs.data(t, c) - syn.Data()(t, c);
-                    real_t w_t = obs.weight(t, c);
-                    residuals_[i](t, c) = r_t;
-                    real_t contrib = 0.5 * w_t * r_t * r_t * obs.dt;
-                    local_misfit += contrib;
-                    local_l2_misfit += contrib;   // identical for L2 kind
-                }
-            }
-        } else if (misfit_type_ == "normalized_correlation") {
-            // Joint vector NCC: norms are sums over ALL components (c, t).
-            real_t norm_d_sq = 0.0, norm_s_sq = 0.0;
-            for (int c = 0; c < ncomp; ++c) {
-                for (int t = 0; t < nt; ++t) {
-                    real_t d_t = obs.data(t, c);
-                    real_t s_t = syn.Data()(t, c);
-                    real_t w_t = obs.weight(t, c);
-                    real_t r_t = d_t - s_t;
-                    residuals_[i](t, c) = r_t;
-                    synthetics_[i](t, c) = s_t;
-                    norm_d_sq += d_t * d_t * w_t * obs.dt;
-                    norm_s_sq += s_t * s_t * w_t * obs.dt;
-                    local_l2_misfit += 0.5 * w_t * r_t * r_t * obs.dt;
-                }
-            }
-            if (norm_d_sq > 0.0 && norm_s_sq > 0.0) {
-                real_t norm_d = std::sqrt(norm_d_sq);
-                real_t norm_s = std::sqrt(norm_s_sq);
-                for (int c = 0; c < ncomp; ++c) {
-                    for (int t = 0; t < nt; ++t) {
-                        real_t d_t = obs.data(t, c);
-                        real_t s_t = syn.Data()(t, c);
-                        real_t w_t = obs.weight(t, c);
-                        real_t r_t = s_t / norm_s - d_t / norm_d;
-                        local_misfit += 0.5 * r_t * r_t * w_t * obs.dt;
-                    }
-                }
-            }
-        } else {
-            MFEM_ABORT("Unknown misfit type: " << misfit_type_
-                       << ". Supported: l2_waveform, normalized_correlation");
-        }
-    }
-
-    misfit_value_ = 0.0;
-    l2_misfit_value_ = 0.0;
-    MPI_Allreduce(&local_misfit, &misfit_value_, 1, MFEM_MPI_REAL_T, MPI_SUM, comm_);
-    MPI_Allreduce(&local_l2_misfit, &l2_misfit_value_, 1, MFEM_MPI_REAL_T, MPI_SUM, comm_);
-
+double AdjointSource::Reduce(double local, double local_l2) {
+    MPI_Allreduce(&local, &misfit_value_, 1, MPI_DOUBLE, MPI_SUM, comm_);
+    MPI_Allreduce(&local_l2, &l2_misfit_value_, 1, MPI_DOUBLE, MPI_SUM, comm_);
+    misfit_value_ *= options_.scale;   // the L2 sidecar stays in the data's units
     return misfit_value_;
 }
 
-// =============================================================================
-// Build adjoint sources (time-reversed weighted residual)
-// =============================================================================
+double AdjointSource::ComputeResidual(const ReceiverArray& receivers) {
+    double l2 = 0.0;
+    const double J = misfit_->Evaluate(receivers, l2);
+    return Reduce(J, l2);
+}
 
-void AdjointSource::BuildAdjointSources(int nt, real_t dt,
-                                         const MaterialField* kappa) {
-    MFEM_VERIFY(observed_, "ObservedData not set before BuildAdjointSources()");
-    MFEM_VERIFY(!residuals_.empty(),
-        "ComputeResidual() must be called before BuildAdjointSources()");
+double AdjointSource::ComputeLinearizedResidual(const ReceiverArray& background,
+                                                const ReceiverArray& born) {
+    double l2 = 0.0;
+    const double J = misfit_->Linearize(background, born, l2);
+    return Reduce(J, l2);
+}
 
-    const auto& obs_list = observed_->GetReceivers();
-    int nobs = static_cast<int>(obs_list.size());
-    int obs_nt = observed_->NumSamples();
-
-    sources_ = std::make_unique<PointSourceCollection>(fes_, comm_);
-
-    // Phase 1: Register one adjoint source per ObservedReceiver (one per
-    // physical receiver × channel). SingleForceSource accepts multi-component
-    // STF and injects each column as a separate spatial-direction force, so
-    // vector-channel receivers produce a proper vector adjoint force here.
-    for (int i = 0; i < nobs; i++) {
-        const auto& obs = obs_list[i];
-        sources_->AddSingleForce(i, obs.position);
-    }
-
-    // Phase 2: Batch PointFinder
-    sources_->Setup();
-
-    // Phase 3: Set STF for local sources only.
-    if (misfit_type_ == "l2_waveform") {
-        // Per-component L2: dJ/ds_c(t) = −w_c(t) · (obs_c − syn_c)
-        // pipeline (taper + time-operator + time-reverse + negate) converts
-        // this into the adjoint-source STF.
-        for (int i = 0; i < nobs; i++) {
-            if (!sources_->GetSource(i)->IsLocal()) continue;
-
-            const auto& obs = obs_list[i];
-            const int ncomp = obs.ncomp;
-            DenseMatrix stf_data(nt, ncomp);
-            stf_data = 0.0;
-
-            for (int c = 0; c < ncomp; ++c) {
-                std::vector<real_t> w_adj(obs_nt, 0.0);
-                for (int t = 0; t < obs_nt; ++t) {
-                    w_adj[t] = obs.weight(t, c) * residuals_[i](t, c);
-                }
-
-                // Pipeline writes into column 0 of a scratch single-column
-                // DenseMatrix; copy into column c of the final STF matrix.
-                DenseMatrix stf_c(nt, 1);
-                stf_c = 0.0;
-                ApplyAdjointPipeline(w_adj, obs_nt, obs.dt, stf_c, nt, dt, obs.type);
-                for (int t = 0; t < nt; ++t) {
-                    stf_data(t, c) = stf_c(t, 0);
-                }
-            }
-            sources_->GetSource(i)->SetSTF(SourceTimeFunction(stf_data, dt));
+DenseMatrix AdjointSource::LinearizedDataGradient(int i) const {
+    MFEM_VERIFY(observed_, "LinearizedDataGradient is for the trace misfits");
+    const auto& obs = observed_->GetReceivers()[i];
+    DenseMatrix g;
+    if (!obs.is_local) return g;
+    g.SetSize(obs.num_samples, obs.ncomp);
+    g = 0.0;
+    const AdjointDensity d = misfit_->Density(i);   // -dJ/d(dd)
+    const double s = d.type_weight * d.scale;
+    for (int c = 0; c < d.w.Width(); ++c) {
+        for (int t = 0; t < d.w.Height(); ++t) {
+            g(t, c) = static_cast<real_t>(-s * d.w(t, c));
         }
-    } else if (misfit_type_ == "normalized_correlation") {
-        // Joint vector NCC: the norms and cross-correlation are sums over
-        // ALL components of the physical receiver, so every component's
-        // adjoint source depends on the full-vector norm.
-        //
-        // dJ/ds_c(t) = w(t,c) / ‖s‖ · [d_c(t)/‖d‖ − s_c(t)·cc/‖s‖²/‖d‖·‖d‖?]
-        //
-        // With cc = <s, d>_w, this reduces to the scalar-case expression
-        // per-component (only the norms are now vector-joint).
-        for (int i = 0; i < nobs; i++) {
-            if (!sources_->GetSource(i)->IsLocal()) continue;
-
-            const auto& obs = obs_list[i];
-            const int ncomp = obs.ncomp;
-
-            // Joint norms + cross-correlation over (c, t)
-            real_t norm_d_sq = 0.0, norm_s_sq = 0.0, cc = 0.0;
-            for (int c = 0; c < ncomp; ++c) {
-                for (int t = 0; t < obs_nt; ++t) {
-                    real_t d_t = obs.data(t, c);
-                    real_t s_t = synthetics_[i](t, c);
-                    real_t w_t = obs.weight(t, c);
-                    norm_d_sq += d_t * d_t * w_t * obs.dt;
-                    norm_s_sq += s_t * s_t * w_t * obs.dt;
-                    cc += s_t * d_t * w_t * obs.dt;
-                }
-            }
-
-            DenseMatrix stf_data(nt, ncomp);
-            stf_data = 0.0;
-
-            if (norm_d_sq > 0.0 && norm_s_sq > 0.0) {
-                real_t norm_d = std::sqrt(norm_d_sq);
-                real_t norm_s = std::sqrt(norm_s_sq);
-
-                for (int c = 0; c < ncomp; ++c) {
-                    std::vector<real_t> w_adj(obs_nt, 0.0);
-                    for (int t = 0; t < obs_nt; ++t) {
-                        real_t d_t = obs.data(t, c);
-                        real_t s_t = synthetics_[i](t, c);
-                        real_t w_t = obs.weight(t, c);
-                        w_adj[t] = w_t / norm_s *
-                            (d_t / norm_d - s_t * cc / (norm_s * norm_s * norm_d));
-                    }
-                    DenseMatrix stf_c(nt, 1);
-                    stf_c = 0.0;
-                    ApplyAdjointPipeline(w_adj, obs_nt, obs.dt, stf_c, nt, dt, obs.type);
-                    for (int t = 0; t < nt; ++t) {
-                        stf_data(t, c) = stf_c(t, 0);
-                    }
-                }
-            }
-            sources_->GetSource(i)->SetSTF(SourceTimeFunction(stf_data, dt));
-        }
-    } else {
-        MFEM_ABORT("Unknown misfit type: " << misfit_type_
-                   << ". Supported: l2_waveform, normalized_correlation");
     }
+    return g;
 }
 
 // =============================================================================
-// Shared adjoint pipeline: taper -> d²/dt² (pressure only) -> time-reverse -> negate
+// Adjoint sources: the misfit's density through the adjoint pipeline
 // =============================================================================
 
-void AdjointSource::ApplyAdjointPipeline(std::vector<real_t>& w_adj,
-                                          int obs_nt, real_t dt_obs,
-                                          DenseMatrix& stf_data,
-                                          int nt, real_t dt,
-                                          ReceiverType recv_type) {
-    // Cosine taper at edges (5% each side)
-    int taper_len = std::max(1, obs_nt / 20);
-    for (int t = 0; t < taper_len; t++) {
-        real_t w = 0.5 * (1.0 - std::cos(M_PI * t / taper_len));
-        w_adj[t] *= w;
-        w_adj[obs_nt - 1 - t] *= w;
+void AdjointSource::BuildAdjointSources(int nt, real_t dt,
+                                        const ReceiverArray& receivers) {
+    misfit_->PrepareAdjoint(nt, dt);
+
+    std::map<std::pair<std::string, ReceiverType>, const ReceiverData*> stations;
+    for (const auto& entry : receivers.GetAllReceivers()) {
+        for (const auto& rd : entry.second) stations[{rd.Name(), entry.first}] = &rd;
     }
 
+    // One adjoint source per point, the transpose of what it records. A
+    // station's SingleForceSource injects each column of a multi-component
+    // STF as a separate spatial-direction force, so a vector channel produces
+    // a proper vector adjoint force; a DAS channel's GaugeForceSource injects
+    // its scalar STF as the point forces of its gauge.
+    const auto points = misfit_->Points();
+    std::vector<const ReceiverData*> recorded(points.size());
+    sources_ = std::make_unique<PointSourceCollection>(fes_, comm_);
+    for (size_t i = 0; i < points.size(); ++i) {
+        const auto it = stations.find({points[i].name, points[i].channel});
+        MFEM_VERIFY(it != stations.end(), "adjoint source: no station "
+                    << points[i].name << " among the receivers");
+        recorded[i] = it->second;
+        if (it->second->Das()) {
+            sources_->AddChannelForce(static_cast<int>(i), *it->second);
+        } else {
+            sources_->AddStationForce(static_cast<int>(i), *it->second);
+        }
+    }
+    sources_->Setup();
+
+    // The density is the owner's; the ranks that hold the rest of a gauge are
+    // sent its STF, point to point, in the order every rank knows.
+    constexpr int kTag = 7402;
+    std::vector<MPI_Request> requests;
+    std::vector<std::pair<int, std::unique_ptr<DenseMatrix>>> incoming;
+    for (size_t i = 0; i < points.size(); ++i) {
+        const ReceiverData& rec = *recorded[i];
+        if (!rec.IsLocal()) {
+            if (rec.Das() && !rec.LocalPoints().empty()) {
+                auto stf = std::make_unique<DenseMatrix>(nt + 1, points[i].ncomp);
+                requests.emplace_back();
+                MPI_Irecv(stf->GetData(), stf->Height() * stf->Width(),
+                          MPITypeMap<real_t>::mpi_type, rec.OwnerRank(), kTag, comm_,
+                          &requests.back());
+                incoming.emplace_back(static_cast<int>(i), std::move(stf));
+            }
+            continue;
+        }
+        const AdjointDensity d = misfit_->Density(static_cast<int>(i));
+        auto stf = std::make_unique<DenseMatrix>(nt + 1, points[i].ncomp);
+        *stf = 0.0;
+        for (int c = 0; c < d.w.Width(); ++c) {
+            ApplyAdjointPipeline(d, c, points[i].channel, *stf);
+        }
+        for (int r : rec.PartRanks()) {
+            requests.emplace_back();
+            MPI_Isend(stf->GetData(), stf->Height() * stf->Width(),
+                      MPITypeMap<real_t>::mpi_type, r, kTag, comm_, &requests.back());
+        }
+        incoming.emplace_back(static_cast<int>(i), std::move(stf));
+    }
+    MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
+    for (auto& [i, stf] : incoming) {
+        sources_->SetSTF(i, SourceTimeFunction(*stf, dt));
+    }
+}
+
+double AdjointSource::ObservedEnergy(ReceiverType type) const {
+    MFEM_VERIFY(observed_, "ObservedData not set before ObservedEnergy()");
+    // Under the end taper J is weighed with (MisfitOptions::TaperWindow), so
+    // that the type weight is the inverse of the energy J measures.
+    double local = 0.0;
+    for (const auto& obs : observed_->GetReceivers()) {
+        if (!obs.is_local || obs.type != type) continue;
+        const std::vector<real_t> taper = options_.TaperWindow(obs.num_samples);
+        for (int c = 0; c < obs.ncomp; ++c) {
+            for (int t = 0; t < obs.num_samples; ++t) {
+                const double d = obs.data(t, c);
+                local += 0.5 * taper[t] * d * d * obs.dt;
+            }
+        }
+    }
+    double total = 0.0;
+    MPI_Allreduce(&local, &total, 1, MPI_DOUBLE, MPI_SUM, comm_);
+    return total;
+}
+
+// =============================================================================
+// Adjoint pipeline: time operator -> time-reverse -> negate
+// =============================================================================
+
+void AdjointSource::ApplyAdjointPipeline(const AdjointDensity& d, int c,
+                                         ReceiverType recv_type, DenseMatrix& stf) const {
+    // No taper here — see MisfitOptions::TaperWindow. The density already
+    // carries whatever weighting J was computed with, which is what keeps the
+    // result the exact gradient of the reported misfit.
+
     // Apply the time-operator dual to (δm/δu) for each receiver-measurement type.
-    // See ApplyTimeOperator's comment for the full table. The same pipeline
-    // serves l2_waveform and normalized_correlation because both build
-    // w_adj ≡ δJ/δm upstream; the operator here enacts the δm/δu duality.
-    std::vector<real_t> processed = w_adj;
-    ApplyTimeOperator(processed, dt_obs, recv_type);
+    // See ApplyTimeOperator's comment for the full table.
+    //
+    // Sign contract, and it is easy to get backwards: the density is
+    // **-δJ/δm**, not +δJ/δm. The negation below is what converts it into the
+    // forcing the adjoint sweep needs.
+    //
+    // One sample longer than the record. A VEL or ACC sample at the record's
+    // last index nt-1 reads the state of index nt, the one the step after the
+    // record would start from (u + dt v + dt^2/2 a: v and a at nt-1 are
+    // (u[nt] - u[nt-2]) / 2dt and (u[nt] - 2u[nt-1] + u[nt-2]) / dt^2
+    // exactly). That state depends on the model like any other, so the
+    // derivative operators are transposed onto it too: the density is
+    // zero-extended to index nt and the time operator writes its output
+    // there, which the backward sweep injects first (AdjointSimulation).
+    const int obs_nt = d.w.Height();
+    std::vector<real_t> processed(static_cast<size_t>(obs_nt) + 1, real_t(0));
+    for (int t = 0; t < obs_nt; ++t) processed[t] = d.type_weight * d.w(t, c);
+    if (!(pressure_identity_ && recv_type == ReceiverType::Pressure)) {
+        ApplyTimeOperator(processed, d.dt, recv_type);
+    }
 
     // Time-reverse and negate
-    for (int t = 0; t < std::min(nt, obs_nt); t++) {
-        int t_rev = obs_nt - 1 - t;
-        if (t_rev >= 0 && t_rev < obs_nt) {
-            stf_data(t, 0) = -processed[t_rev];
-        }
+    for (int t = 0; t < std::min(stf.Height(), obs_nt + 1); t++) {
+        stf(t, c) = static_cast<real_t>(
+            -static_cast<double>(processed[obs_nt - t]) * d.scale);
     }
 }
 
@@ -347,36 +307,47 @@ void AdjointSource::ApplyAdjointPipeline(std::vector<real_t>& w_adj,
 //     ACC  ü       d²/dt²    d²/dt²    +d²/dt²  (two IBPs)
 //     PS   -φ̈      -d²/dt²   -d²/dt²   +d²/dt²  (two IBPs, sign from p=-φ̈)
 //
-// Boundary handling: central-diff stencils are zero-padded at t=0 and t=N-1
-// for the second derivative; first-derivative uses one-sided diffs there.
-// Those edges are already tapered to ~0 by the cosine window upstream, so the
-// stencil approximation there is harmless.
+// Boundary handling. O^* must be the *transpose* of O, not merely the same
+// stencil. For the second derivative that means zero-extending the input
+// (x[-1] = x[N] = 0) and writing an output at every index; D2 is symmetric, so
+// that is its own transpose. Writing no output at t=0 and t=N-1, as this did,
+// is the transpose of a different operator.
+//
+// The first derivative is the same: central and zero-extended, which is
+// antisymmetric, so -D1 is its transpose. It used one-sided differences at the
+// two ends, twice the transpose's value at the last sample. That sample
+// reaches the kernel since the backward sweep injects the record's last two
+// (CoupledAdjointSimulation::AdjointStep), and VEL then read O(dt^2) off.
+//
+// ApplyAdjointPipeline hands it the density one sample longer than the
+// record, so that the output at index nt is the transpose's too.
 
 void AdjointSource::ApplyTimeOperator(std::vector<real_t>& x, real_t dt,
                                        ReceiverType recv_type) {
     const int n = static_cast<int>(x.size());
     if (n < 2) return;
 
-    if (recv_type == ReceiverType::Pressure ||
-        recv_type == ReceiverType::Acceleration) {
+    const int derivative = ReceiverTypeInfoOf(recv_type).derivative;
+    if (derivative == 2) {
         const real_t inv_dt2 = 1.0 / (dt * dt);
         std::vector<real_t> out(n, 0.0);
-        for (int t = 1; t < n - 1; ++t) {
-            out[t] = (x[t + 1] - 2.0 * x[t] + x[t - 1]) * inv_dt2;
+        for (int t = 0; t < n; ++t) {
+            const real_t prev = (t > 0)     ? x[t - 1] : real_t(0);
+            const real_t next = (t < n - 1) ? x[t + 1] : real_t(0);
+            out[t] = (next - 2.0 * x[t] + prev) * inv_dt2;
         }
         x.swap(out);
-    } else if (recv_type == ReceiverType::Velocity) {
+    } else if (derivative == 1) {
         const real_t inv_2dt = 0.5 / dt;
         std::vector<real_t> out(n, 0.0);
-        for (int t = 1; t < n - 1; ++t) {
-            out[t] = -(x[t + 1] - x[t - 1]) * inv_2dt;
+        for (int t = 0; t < n; ++t) {
+            const real_t prev = (t > 0)     ? x[t - 1] : real_t(0);
+            const real_t next = (t < n - 1) ? x[t + 1] : real_t(0);
+            out[t] = -(next - prev) * inv_2dt;
         }
-        // One-sided at endpoints so a non-zero edge doesn't silently drop.
-        out[0]     = -(x[1] - x[0]) / dt;
-        out[n - 1] = -(x[n - 1] - x[n - 2]) / dt;
         x.swap(out);
     }
-    // Displacement / Gradient: identity — no-op
+    // Derivative 0 (displacement): identity -- no-op
 }
 
 }  // namespace SEM

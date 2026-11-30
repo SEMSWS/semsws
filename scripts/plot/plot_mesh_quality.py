@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Plot mesh quality histograms from evaluate_mesh CSV output.
 

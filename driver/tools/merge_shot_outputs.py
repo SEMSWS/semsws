@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Merge per-shot SEMSWS HDF5 outputs into a single bundled v2.0 file.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Merge per-shot SEMSWS outputs (observation files) into one observation file.
 
 Usage:
     python -m semsws_driver.tools.merge_shot_outputs \
@@ -17,12 +18,12 @@ from pathlib import Path
 # and as a direct script on the path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from semsws_driver.io.hdf5_v2 import merge_shot_outputs  # noqa: E402
+from semsws_driver.io.observation import merge_shots  # noqa: E402
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("inputs", nargs="+", help="per-shot HDF5 files (v2.0)")
+    ap.add_argument("inputs", nargs="+", help="per-shot output files")
     ap.add_argument("--output", "-o", required=True,
                     help="path for the merged file")
     ap.add_argument("--shot-ids", default=None,
@@ -35,13 +36,10 @@ def main() -> int:
     shot_ids = None
     if args.shot_ids is not None:
         shot_ids = [int(s) for s in args.shot_ids.split(",")]
+    if args.no_overwrite and Path(args.output).exists():
+        ap.error(f"{args.output} exists")
 
-    out = merge_shot_outputs(
-        sources=args.inputs,
-        output=args.output,
-        output_shot_ids=shot_ids,
-        overwrite=not args.no_overwrite,
-    )
+    out = merge_shots(args.inputs, args.output, ids=shot_ids)
     print(f"merged → {out}")
     return 0
 

@@ -1,0 +1,78 @@
+name: Ocean-bottom nodes on a sloping seafloor
+#
+# Water over rock, with a seafloor that falls 500 m across the line, and a row
+# of nodes buried one metre under it. Nobody knows the z of a node on a seabed;
+# what they know is that it sits on the bottom. So the stations are written
+# against the seafloor, and the mesh -- this one or a finer one -- says where
+# that is.
+#
+# One file for both programs: the mesher reads `mesh.box`, the solver the mesh
+# it wrote.
+#
+#   box_mesh --config ocean_bottom.yaml
+#   mpirun -np 2 semsws --config ocean_bottom.yaml
+
+simulation:
+  dimension: 2
+  order: 4
+  dt: 2.0e-4
+  steps: 10000
+  directory: ./_ocean_bottom
+  log_interval: 1000
+
+mesh:
+  type: box
+  file: ocean_bottom.mesh
+  max_freq: 10.0
+  ppw: 4.0
+  box:
+    origin: [0.0, -2600.0]
+    size: [4000.0]
+    elements: [40]
+    geometry_order: 2
+    # Top down. `fluid: true` names the seam below the water `fluid_solid`,
+    # which is what `seafloor` resolves to.
+    bands:
+      - {name: water, thickness: 600.0, elements: 6, attribute: 1, fluid: true}
+      - {name: rock, thickness: 2000.0, elements: 20, attribute: 2}
+    # The bathymetry: elevations against the flat base of the water, every
+    # 1000 m from x = 0.
+    surfaces:
+      - {name: seafloor, at: water, file: seafloor.grid, taper_depth: 1500.0,
+         taper_above: 550.0}
+
+material:
+  type: coupled
+  fluid: {attribute: 1, type: isotropic_acoustic, format: constant,
+          vp: 1500.0, rho: 1020.0}
+  solid: {attribute: 2, type: isotropic_elastic, format: constant,
+          vp: 3000.0, vs: 1700.0, rho: 2400.0}
+
+boundary:
+  absorbing: {sides: [left, right, bottom], thickness: 400.0, alpha: 9.0}
+  # The sea surface is p = 0. A fluid side left out is a rigid wall, not a
+  # free surface, so the water's top has to be named here.
+  dirichlet: [free_surface]
+
+sources:
+  # An air gun 10 m under the sea surface.
+  relative_to: surface
+  list:
+  - type: pressure
+    location: [810.0, -10.0]
+    wavelet: {type: ricker, frequency: 8.0, delay: 0.15, amplitude: 1.0e6}
+
+receivers:
+  # Every node 1 m below the seafloor, wherever the seafloor is under it --
+  # here, from a line, and the same for a list or the stations of a bundle.
+  # `depth_below` wins over the height a station states itself (the -1 on the
+  # line is the same depth, so nothing is overridden; the run counts any that
+  # differ). Zero puts the nodes on the interface, where both sides record.
+  relative_to: seafloor
+  depth_below: 1.0
+  type: [VEL]
+  output: {formats: [hdf5], filename: obn}
+  line: {start: [1000.0, -1.0], end: [3400.0, -1.0], n_points: 13}
+
+device:
+  type: cpu

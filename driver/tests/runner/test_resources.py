@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Allocation detection tests with env mocking."""
 
 from __future__ import annotations
@@ -226,9 +227,53 @@ def test_resource_pool_gpu_isolation_env():
                          device_kind="hip")
     # 2 slots, each gets 1 GPU
     assert pool.n_slots == 2
-    assert pool.slots[0].env_overrides["ROCR_VISIBLE_DEVICES"] == "0"
-    assert pool.slots[0].env_overrides["HIP_VISIBLE_DEVICES"] == "0"
-    assert pool.slots[1].env_overrides["ROCR_VISIBLE_DEVICES"] == "1"
+    # positions the node's gpu_select.sh turns into its own ROCR/HIP devices
+    assert pool.slots[0].env_overrides["SEMSWS_GPU_INDICES"] == "0"
+    assert pool.slots[0].env_overrides["SEMSWS_GPU_VAR"] == "ROCR_VISIBLE_DEVICES"
+    assert pool.slots[1].env_overrides["SEMSWS_GPU_INDICES"] == "1"
+
+
+def test_two_ranks_per_shot_take_two_gpus_each_and_share_none():
+    """The Earth Simulator shape: a shot split across two GPUs, two at a time.
+
+    ranks_per_shot=2 with device_kind=cuda means gpus_per_shot=2 -- the
+    factory ties the two together, one rank to one GPU -- so a node with
+    eight GPUs carves into four slots and two concurrent shots occupy four
+    GPUs between them. The property that matters is not the count but the
+    disjointness: two shots handed the same device do run, and produce the
+    right answer, at half the speed and with no error anywhere to say why.
+    """
+    alloc = Allocation(
+        scheduler="manual", nodes=["gn07"],
+        cpus_per_node=64, gpus_per_node=8, ranks_per_node=8,
+    )
+    pool = ResourcePool(allocation=alloc, ranks_per_shot=2, gpus_per_shot=2,
+                        cpus_per_rank=8, device_kind="cuda")
+
+    assert pool.n_slots == 4
+    for slot in pool.slots:
+        assert len(slot.gpu_ids) == 2
+        assert slot.env_overrides["SEMSWS_GPU_INDICES"] == \
+            ",".join(str(g) for g in slot.gpu_ids)
+
+    seen: list[int] = []
+    for slot in pool.slots:
+        seen.extend(slot.gpu_ids)
+    assert sorted(seen) == list(range(8)), "a GPU is in two slots at once"
+
+
+def test_one_rank_per_shot_puts_every_shot_on_its_own_gpu():
+    """Eight shots at a time, eight GPUs, one each and no sharing."""
+    alloc = Allocation(
+        scheduler="manual", nodes=["gn07"],
+        cpus_per_node=64, gpus_per_node=8, ranks_per_node=8,
+    )
+    pool = ResourcePool(allocation=alloc, ranks_per_shot=1, gpus_per_shot=1,
+                        cpus_per_rank=8, device_kind="cuda")
+
+    assert pool.n_slots == 8
+    devices = [s.env_overrides["SEMSWS_GPU_INDICES"] for s in pool.slots]
+    assert sorted(devices, key=int) == [str(i) for i in range(8)]
 
 
 def test_resource_pool_no_fit_raises():
@@ -331,8 +376,8 @@ def test_manual_via_detect_allocation_with_nodefile_string(monkeypatch, tmp_path
 def test_pbs_env_var_overrides_file_count(monkeypatch, tmp_path):
     """When PBS_NUM_PPN is set, it wins regardless of nodefile format.
 
-    NQSV-style 1-line-per-node nodefile used to misread as
-    ranks_per_node=1; with the new logic, PBS_NUM_PPN takes priority.
+    An NQSV-style 1-line-per-node nodefile would read as ranks_per_node=1;
+    PBS_NUM_PPN takes priority.
     """
     nf = tmp_path / "nodefile"
     nf.write_text("cn698\ncn686\ncn683\ncn688\n")   # 1 line / node
@@ -483,3 +528,59 @@ def test_resolve_nodes_file_sorts_and_dedupes(tmp_path):
     nf = tmp_path / "nf"
     nf.write_text("b\na\nb\nc\na\n")
     assert _resolve_nodes(str(nf)) == ["a", "b", "c"]
+
+
+# ---- local slots come from the driver's own affinity -----------------------
+
+def test_local_slots_are_carved_from_the_allowed_cpus(monkeypatch):
+    """A driver started under `taskset -c 6-11` carves its slots from 6-11.
+
+    Counting 0 .. cpu_count-1 instead gave every driver on the host the same
+    slots, so several runs started side by side pinned all their shots to
+    the same cores while the rest of the machine sat idle.
+    """
+    for k in ("SLURM_JOB_ID", "PJM_JOBID", "PBS_JOBID", "LSB_JOBID"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr("os.sched_getaffinity", lambda pid: {6, 7, 8, 9, 10, 11})
+    a = detect_allocation(force="local")
+    assert a.cpus_per_node == 6
+    assert a.cpu_ids == [6, 7, 8, 9, 10, 11]
+    pool = ResourcePool(allocation=a, ranks_per_shot=2, gpus_per_shot=0,
+                        cpus_per_rank=1)
+    used = sorted(c for s in pool.slots for c in s.cpu_ids)
+    assert used == [6, 7, 8, 9, 10, 11]
+    assert [s.cpu_ids for s in pool.slots] == [[6, 7], [8, 9], [10, 11]]
+
+
+def test_two_drivers_with_disjoint_affinity_share_no_cpu(monkeypatch):
+    for k in ("SLURM_JOB_ID", "PJM_JOBID", "PBS_JOBID", "LSB_JOBID"):
+        monkeypatch.delenv(k, raising=False)
+    cpus = []
+    for allowed in ({0, 1, 2}, {3, 4, 5}):
+        monkeypatch.setattr("os.sched_getaffinity", lambda pid, a=allowed: a)
+        pool = ResourcePool(allocation=detect_allocation(force="local"),
+                            ranks_per_shot=1, gpus_per_shot=0, cpus_per_rank=1)
+        cpus.append({c for s in pool.slots for c in s.cpu_ids})
+    assert cpus[0] == {0, 1, 2} and cpus[1] == {3, 4, 5}
+
+
+def test_a_gpu_shot_spans_nodes_of_one_gpu():
+    """One GPU a node: a 2-GPU shot is one rank on each of two
+    nodes, each shown its own GPU 0; a 1-GPU shot is a slot per node."""
+    alloc = Allocation(scheduler="manual", nodes=["g1", "g2", "g3", "g4"],
+                       cpus_per_node=72, gpus_per_node=1, ranks_per_node=4)
+    pool = ResourcePool(allocation=alloc, ranks_per_shot=2, gpus_per_shot=2,
+                        cpus_per_rank=1, device_kind="cuda")
+    assert pool.n_slots == 2
+    assert pool.slots[0].nodes == ["g1", "g2"] and pool.slots[1].nodes == ["g3", "g4"]
+    assert pool.slots[0].gpu_ids == [0] and pool.slots[0].cpu_ids == [0]
+    assert pool.slots[0].env_overrides["SEMSWS_GPU_INDICES"] == "0"
+
+    one = ResourcePool(allocation=alloc, ranks_per_shot=1, gpus_per_shot=1,
+                       cpus_per_rank=1, device_kind="cuda")
+    assert [s.nodes for s in one.slots] == [["g1"], ["g2"], ["g3"], ["g4"]]
+
+    import pytest
+    with pytest.raises(RuntimeError, match="requires 8 nodes"):
+        ResourcePool(allocation=alloc, ranks_per_shot=8, gpus_per_shot=8,
+                     cpus_per_rank=1, device_kind="cuda")

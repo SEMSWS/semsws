@@ -1,0 +1,8 @@
+# The outer core, which is the whole of the fluid Earth.
+#
+# One band, because PREM has one fluid layer. `material.fluid.attributes` names
+# it too -- the mesh knows which bands are fluid, so that list is derivable and
+# is stated twice for now.
+
+attributes:
+  2:  {mode: radial_1d, model: prem}   # outer_core

@@ -1,236 +1,110 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Displacement of a moment tensor in an unbounded elastic solid.
+
+Aki & Richards (2002), Quantitative Seismology, eq. 4.29, the double couple of
+4.32-4.33 included. With g the direction from the source to the receiver, r
+the distance and M s(t) the moment,
+
+    4 pi rho u = N  / r^4          int_{r/vp}^{r/vs} T s(t - T) dT
+               + Ip / (vp^2 r^2)   s(t - r/vp)   - Is / (vs^2 r^2)   s(t - r/vs)
+               + Fp / (vp^3 r)     s'(t - r/vp)  - Fs / (vs^3 r)     s'(t - r/vs)
+
+where every pattern is a combination of three vectors, g (g.M.g), g tr M and
+M.g -- PATTERNS below. Each term is a pattern times a time series, so the
+traces are one matrix product.
+
+The integral is a sum over the time samples from the one at or before r/vp to
+the one at or before r/vs, and s' a difference of the samples either side:
+what the references in ref/ were made with. In closed form both differ from
+it by 2e-3 of a trace's peak or less.
+
+Material, source, stations and times are those of the run's configuration.
+
+    python3 generate_analytical.py [config.yaml] [--out ref]
 """
-Generate analytical solution for 3D elastic full-space benchmark.
 
-Computes displacement Green's function for a double-couple source (Mrp only)
-using Aki & Richards (2002) eq. 4.32-4.33, with a Ricker wavelet STF.
+import argparse
+from pathlib import Path
 
-Outputs:
-  - ref/XX.Z[1-6].FX[XYZ].semd: Reference seismograms
-
-Adapted from SPECFEM3D analytic_solution_elastic benchmark.
-
-Coordinate conventions:
-  Aki & Richards: x=North, y=East, z=Down
-  SEMSWS:       x=East,  y=North, z=Up (= SPECFEM3D Cartesian)
-
-The Mrp moment tensor component corresponds to:
-  A&R: slip on (x1,x2)-plane along x1 -> radiation sin(2*theta)*cos(phi) etc.
-  SEMSWS: Mxz (since r=Up=z, p=East=x)
-"""
-
-import os
 import numpy as np
+import yaml
 
-# =============================================================================
-# Physical parameters
-# =============================================================================
-RHO = 2300.0       # density (kg/m^3)
-ALPHA = 3500.0     # P-wave velocity (m/s)
-BETA = 2000.0      # S-wave velocity (m/s)
-M0 = 1.0e16        # scalar moment (N-m) = 1e23 dyne-cm
-
-# Ricker wavelet parameters (must match config.yaml)
-F0 = 1.0            # center frequency (Hz)
-T0_DELAY = 1.5      # time delay / peak time (s)
-
-# Time parameters
-DT = 0.005          # time step (s)
-NSTEPS = 1200       # number of time steps
-
-# SEMSWS domain
-SRC_X = 12000.0
-SRC_Y = 12000.0
-SRC_Z = 12000.0
-
-# Receivers: defined in A&R convention (x_north, y_east, z_down) relative to source
-# Original distances from scaling_results benchmark (r = 5000-7280 m)
-STATIONS = [
-    # name,  x_AR(North), y_AR(East), z_AR(Down)
-    ("R1",   1000.0,      3000.0,     4000.0),
-    ("R2",   3000.0,      1000.0,     4000.0),
-    ("R3",   1000.0,      6000.0,     4000.0),
-    ("R4",   6000.0,      1000.0,     4000.0),
-    ("R5",   1000.0,      6000.0,     2000.0),
-    ("R6",   6000.0,      1000.0,     2000.0),
-]
+#        g (g.M.g)  g tr M   M.g
+PATTERNS = np.array([
+    [15.0, -3.0, -6.0],    # N
+    [6.0, -1.0, -2.0],     # Ip
+    [6.0, -1.0, -3.0],     # Is
+    [1.0, 0.0, 0.0],       # Fp
+    [1.0, 0.0, -1.0],      # Fs
+])
 
 
-# =============================================================================
-# Ricker wavelet and its derivative / integral
-# =============================================================================
-def ricker(t):
-    """Ricker wavelet: (1 - 2*pi^2*f0^2*t^2) * exp(-pi^2*f0^2*t^2)
-    where t is time relative to peak (t_abs - t0_delay)."""
-    arg = np.pi**2 * F0**2 * t**2
-    return (1.0 - 2.0 * arg) * np.exp(-arg)
+def ricker(t, frequency):
+    a = (np.pi * frequency * t) ** 2
+    return (1.0 - 2.0 * a) * np.exp(-a)
 
 
-def ricker_diff(t, dt):
-    """Numerical derivative of Ricker wavelet."""
-    return (ricker(t + dt) - ricker(t - dt)) / (2.0 * dt)
+def displacement(offset, moment, vp, vs, rho, wavelet, dt, steps):
+    """(3, steps) displacement at `offset` from the source, sampled from t = 0."""
+    r = np.linalg.norm(offset)
+    g = offset / r
+    vectors = np.array([g * (g @ moment @ g), g * np.trace(moment), moment @ g])
 
+    t = dt * np.arange(steps)
+    tp, ts = r / vp, r / vs
 
-def ricker_conv(t_abs, dt, r, alpha, beta):
-    """Convolution of Ricker STF between r/alpha and r/beta (near-field term).
-    Int_{r/alpha}^{r/beta} stf(t - tau) * tau * dtau
-    """
-    nmin = int((r / alpha) / dt)
-    nmax = int((r / beta) / dt)
-    val = 0.0
-    for i in range(nmin, nmax + 1):
-        tau = i * dt
-        t_rel = t_abs - tau - T0_DELAY  # relative to Ricker peak
-        val += ricker(t_rel) * tau * dt
-    return val
+    def rate(x):
+        return (wavelet(x + dt) - wavelet(x - dt)) / (2.0 * dt)
 
+    # dt sum_j (j dt) s(t - j dt), j = first..last, as a convolution.
+    first, last = int(tp / dt), int(ts / dt)
+    history = wavelet(dt * np.arange(-last, steps - first))
+    ramp = dt * np.arange(first, last + 1)
+    near = dt * np.convolve(history, ramp, mode="valid")
 
-# =============================================================================
-# Analytical solution for one receiver
-# =============================================================================
-def compute_analytical(x_north, y_east, z_down):
-    """
-    Compute displacement for Mrp double-couple in homogeneous full-space.
-
-    Args:
-        x_north, y_east, z_down: receiver position in A&R convention
-                                  (relative to source at origin)
-
-    Returns:
-        times: array of time values
-        u_east, u_north, u_up: displacement in SEMSWS convention
-    """
-    # Distance and spherical coordinates (A&R: x=N, y=E, z=Down)
-    r = np.sqrt(x_north**2 + y_east**2 + z_down**2)
-    theta = np.arccos(z_down / r)
-    phi = np.arctan2(y_east, x_north)
-
-    print(f"  r={r:.1f} m, theta={np.degrees(theta):.1f} deg, phi={np.degrees(phi):.1f} deg")
-    print(f"  P-arrival: {r/ALPHA:.3f} s, S-arrival: {r/BETA:.3f} s")
-
-    # Time array (simulation starts at t=0)
-    n_samples = NSTEPS
-    times = np.zeros(n_samples)
-    u_sph = np.zeros((n_samples, 3))  # r, theta, phi
-
-    # Amplitude coefficients (Aki & Richards eq. 4.32)
-    cn  = M0 / (4.0 * np.pi * RHO * r**4)
-    cip = M0 / (4.0 * np.pi * RHO * ALPHA**2 * r**2)
-    cis = M0 / (4.0 * np.pi * RHO * BETA**2 * r**2)
-    cfp = M0 / (4.0 * np.pi * RHO * ALPHA**3 * r)
-    cfs = M0 / (4.0 * np.pi * RHO * BETA**3 * r)
-
-    # Radiation pattern coefficients (eq. 4.33) for Mrp
-    an = np.array([
-        9.0 * np.sin(2*theta) * np.cos(phi),
-        -6.0 * np.cos(2*theta) * np.cos(phi),
-        6.0 * np.cos(theta) * np.sin(phi)
+    terms = np.array([
+        near / r**4,
+        wavelet(t - tp) / (vp * r) ** 2,
+        -wavelet(t - ts) / (vs * r) ** 2,
+        rate(t - tp) / (vp**3 * r),
+        -rate(t - ts) / (vs**3 * r),
     ])
-    aip = np.array([
-        4.0 * np.sin(2*theta) * np.cos(phi),
-        -2.0 * np.cos(2*theta) * np.cos(phi),
-        2.0 * np.cos(theta) * np.sin(phi)
-    ])
-    ais = np.array([
-        -3.0 * np.sin(2*theta) * np.cos(phi),
-        3.0 * np.cos(2*theta) * np.cos(phi),
-        -3.0 * np.cos(theta) * np.sin(phi)
-    ])
-    afp = np.array([
-        np.sin(2*theta) * np.cos(phi),
-        0.0,
-        0.0
-    ])
-    afs = np.array([
-        0.0,
-        np.cos(2*theta) * np.cos(phi),
-        -np.cos(theta) * np.sin(phi)
-    ])
-
-    # Time loop
-    for idx in range(n_samples):
-        t_abs = idx * DT
-        times[idx] = t_abs
-
-        # Ricker STF evaluated at retarded times (relative to peak)
-        t_p = t_abs - r/ALPHA - T0_DELAY
-        t_s = t_abs - r/BETA - T0_DELAY
-
-        stf_p = ricker(t_p)
-        stf_s = ricker(t_s)
-        stf_p_diff = ricker_diff(t_p, DT)
-        stf_s_diff = ricker_diff(t_s, DT)
-        stf_conv = ricker_conv(t_abs, DT, r, ALPHA, BETA)
-
-        # Displacement in spherical coordinates (r, theta, phi)
-        for i in range(3):
-            nf = cn * an[i] * stf_conv
-            ip = cip * aip[i] * stf_p + cis * ais[i] * stf_s
-            ff = cfp * afp[i] * stf_p_diff + cfs * afs[i] * stf_s_diff
-            u_sph[idx, i] = nf + ip + ff
-
-    # Convert spherical (r, theta, phi) to A&R Cartesian (x=N, y=E, z=Down)
-    st, ct = np.sin(theta), np.cos(theta)
-    sp, cp = np.sin(phi), np.cos(phi)
-
-    u_north = u_sph[:, 0] * st * cp + u_sph[:, 1] * ct * cp - u_sph[:, 2] * sp
-    u_east  = u_sph[:, 0] * st * sp + u_sph[:, 1] * ct * sp + u_sph[:, 2] * cp
-    u_down  = u_sph[:, 0] * ct      - u_sph[:, 1] * st
-
-    # Convert to SEMSWS convention: x=East, y=North, z=Up
-    u_x = u_east
-    u_y = u_north
-    u_z = -u_down  # Up = -Down
-
-    return times, u_x, u_y, u_z
+    return (PATTERNS @ vectors).T @ terms / (4.0 * np.pi * rho)
 
 
-# =============================================================================
-# Main
-# =============================================================================
 def main():
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    ref_dir = os.path.join(script_dir, "ref")
-    os.makedirs(ref_dir, exist_ok=True)
+    here = Path(__file__).resolve().parent
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("config", nargs="?", type=Path, default=here / "config.yaml")
+    ap.add_argument("--out", type=Path, help="default: ref/ beside the configuration")
+    args = ap.parse_args()
+    cfg = yaml.safe_load(args.config.read_text())
+    out = args.out or args.config.resolve().parent / "ref"
+    out.mkdir(exist_ok=True)
 
-    print(f"Ricker wavelet: f0={F0} Hz, delay={T0_DELAY} s")
-    print(f"Time: dt={DT}, steps={NSTEPS}, t=[0, {(NSTEPS-1)*DT}] s")
-    print()
+    dt, steps = cfg["simulation"]["dt"], cfg["simulation"]["steps"]
+    material = [cfg["material"][k] for k in ("vp", "vs", "rho")]
+    (source,) = cfg["sources"]["list"]
+    m = {k: float(v) for k, v in source["moment_tensor"].items()}
+    moment = np.array([[m["Mxx"], m["Mxy"], m["Mxz"]],
+                       [m["Mxy"], m["Myy"], m["Myz"]],
+                       [m["Mxz"], m["Myz"], m["Mzz"]]])
+    stf = source["wavelet"]
+    assert stf["type"] == "ricker"
 
-    # Generate analytical seismograms for each station
-    for name, x_n, y_e, z_d in STATIONS:
-        print(f"Station {name}: A&R (x_N={x_n}, y_E={y_e}, z_D={z_d})")
+    def wavelet(t):
+        return stf["amplitude"] * ricker(t - stf["delay"], stf["frequency"])
 
-        # SEMSWS position
-        sem_x = SRC_X + y_e   # East offset
-        sem_y = SRC_Y + x_n   # North offset
-        sem_z = SRC_Z - z_d   # Up
-        print(f"  SEMSWS position: ({sem_x}, {sem_y}, {sem_z})")
-
-        times, u_x, u_y, u_z = compute_analytical(x_n, y_e, z_d)
-
-        # Write reference files in SEMSWS format: time amplitude
-        for comp, data in [("x", u_x), ("y", u_y), ("z", u_z)]:
-            fname = os.path.join(ref_dir, f"{name}_{comp}.d")
-            with open(fname, 'w') as f:
-                for t, u in zip(times, data):
-                    f.write(f"  {t:14.8E}   {u:14.8E}\n")
-
-        print(f"  Written: {name}_[x,y,z].d")
-        print()
-
-    print("Done. Reference files in ref/")
-    print()
-
-    # Print receiver locations for config.yaml
-    print("SEMSWS receiver locations for config.yaml:")
-    for name, x_n, y_e, z_d in STATIONS:
-        sem_x = SRC_X + y_e
-        sem_y = SRC_Y + x_n
-        sem_z = SRC_Z - z_d
-        print(f'    - name: "{name}"')
-        print(f'      location: [{sem_x:.1f}, {sem_y:.1f}, {sem_z:.1f}]')
+    for station in cfg["receivers"]["list"]:
+        offset = np.subtract(station["location"], source["location"])
+        u = displacement(offset, moment, *material, wavelet, dt, steps)
+        for component, trace in zip("xyz", u):
+            np.savetxt(out / f"{station['name']}_{component}.d",
+                       np.c_[dt * np.arange(steps), trace], fmt="  %14.8E   %14.8E")
+        print(f"{station['name']}: r = {np.linalg.norm(offset):.1f} m, "
+              f"peak {np.abs(u).max():.4e} m")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

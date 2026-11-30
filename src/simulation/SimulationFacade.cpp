@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SimulationFacade.cpp
  * @brief Core implementation of SimulationFacade template
@@ -8,19 +9,16 @@
  */
 
 #include "simulation/SimulationFacade.hpp"
-#include "util/CFLReport.hpp"
+#include "simulation/CFLReport.hpp"
+#include "simulation/WavelengthReport.hpp"
 #include "util/ElementMetrics.hpp"
+#include "util/FloatEnv.hpp"
 
 #include <limits>
 #include <iomanip>
 #include <fstream>
 #include <sstream>
 
-// For flush-to-zero (FTZ) and denormals-are-zero (DAZ) mode
-#ifdef __x86_64__
-#include <xmmintrin.h>
-#include <pmmintrin.h>
-#endif
 
 using mfem::real_t;
 using mfem::ParMesh;
@@ -37,18 +35,6 @@ using mfem::DenseMatrix;
 
 namespace {
 
-// Compute maximum element size (per process)
-// type=2 returns h_max (maximum singular value of Jacobian)
-real_t ComputeLocalHMax(ParMesh& mesh) {
-    int ne = mesh.GetNE();
-    real_t h_max_local = 0.0;
-    for (int e = 0; e < ne; e++) {
-        real_t h = mesh.GetElementSize(e, 2);  // type=2 for h_max
-        if (h > h_max_local) h_max_local = h;
-    }
-    return h_max_local;
-}
-
 // (ComputeElementMinGLLDistance moved to include/util/ElementMetrics.hpp
 // so CoupledSimulationFacade's CFL reporter can share the same routine.)
 
@@ -63,23 +49,24 @@ namespace SEM {
 template<int Dim>
 SimulationFacade<Dim>::SimulationFacade(MPI_Comm comm)
     : comm_(comm),
-      components_(comm),
-      runner_(comm),
+      fwd_(comm),
       io_(comm)
 {
     MPI_Comm_rank(comm_, &rank_);
     MPI_Comm_size(comm_, &num_procs_);
 
-    // Enable flush-to-zero (FTZ) and denormals-are-zero (DAZ) mode
-    // This prevents massive slowdown when computing with very small numbers
-#ifdef __x86_64__
-    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
-    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
-#endif
+    // Subnormals cost an x86 core tens of times an ordinary operand, and an
+    // explicit solver makes them in bulk. See util/FloatEnv.hpp.
+    EnableFlushToZero();
 }
 
 template<int Dim>
 SimulationFacade<Dim>::~SimulationFacade() = default;
+
+template<int Dim>
+void SimulationFacade<Dim>::ConvertState(bool to_si) {
+    fwd_.ConvertState(scales_, to_si);
+}
 
 // =============================================================================
 // Execution Methods
@@ -92,12 +79,12 @@ void SimulationFacade<Dim>::Initialize() {
     MFEM_VERIFY(operator_ready_, "Operator must be set up before initialization");
 
     // Setup runner dependencies
-    runner_.SetOperator(op_.get());
-    runner_.SetIntegrator(integrator_.get());
-    if (config_) runner_.SetT0(config_->GetT0());
+    fwd_.runner.SetOperator(fwd_.op.get());
+    fwd_.runner.SetIntegrator(fwd_.integrator.get());
+    if (config_) fwd_.runner.SetT0(config_->GetT0());
 
     // Initialize via runner
-    runner_.Initialize(components_.U(), components_.V(), components_.A());
+    fwd_.runner.Initialize(fwd_.comp.U(), fwd_.comp.V(), fwd_.comp.A());
 }
 
 template<int Dim>
@@ -106,18 +93,14 @@ bool SimulationFacade<Dim>::Step() {
     RecordReceivers();
 
     // Time integration and step increment
-    bool more = runner_.Step(components_.U(), components_.V(), components_.A());
+    bool more = fwd_.runner.Step(fwd_.comp.U(), fwd_.comp.V(), fwd_.comp.A());
 
     return more;
 }
 
 template<int Dim>
 void SimulationFacade<Dim>::Reset() {
-    runner_.Reset(components_.U(), components_.V(), components_.A(), op_.get());
-
-    if (receivers_) {
-        receivers_->ResetData();
-    }
+    fwd_.Reset();
 }
 
 // =============================================================================
@@ -126,12 +109,12 @@ void SimulationFacade<Dim>::Reset() {
 
 template<int Dim>
 void SimulationFacade<Dim>::SetStepCallback(StepCallback callback) {
-    runner_.SetStepCallback(std::move(callback));
+    fwd_.runner.SetStepCallback(std::move(callback));
 }
 
 template<int Dim>
 void SimulationFacade<Dim>::SetProgressCallback(ProgressCallback callback, int interval) {
-    runner_.SetProgressCallback(std::move(callback), interval);
+    fwd_.runner.SetProgressCallback(std::move(callback), interval);
 }
 
 // =============================================================================
@@ -140,9 +123,9 @@ void SimulationFacade<Dim>::SetProgressCallback(ProgressCallback callback, int i
 
 template<int Dim>
 void SimulationFacade<Dim>::PrintSummary(std::ostream& os) const {
-    io_.PrintSummary(os, components_, material_.get(),
-                     runner_.Dt(), runner_.NumSteps(), num_procs_,
-                     sources_.get(), receivers_.get());
+    io_.PrintSummary(os, fwd_.comp, fwd_.material.get(),
+                     fwd_.runner.Dt(), fwd_.runner.NumSteps(), num_procs_,
+                     fwd_.sources.get(), fwd_.receivers.get());
 
     // CFL and resolution info (MPI collective operations — all ranks must participate)
     real_t dt_cfl = 0.0;
@@ -152,37 +135,17 @@ void SimulationFacade<Dim>::PrintSummary(std::ostream& os) const {
     bool has_cfl_info = false;
 
     if (mesh_ready_ && material_ready_ && config_) {
-        // const_cast needed: MFEM GetElementSize/GetElementTransformation are
-        // non-const but logically read-only
-        auto& mesh = const_cast<ParMesh&>(components_.Mesh());
-        int N = components_.Order();
-        real_t cfl_factor = config_->GetCflFactor();
-        real_t min_dt_local = std::numeric_limits<real_t>::max();
-        for (int e = 0; e < mesh.GetNE(); e++) {
-            real_t dist_min = ComputeElementMinGLLDistance<Dim>(mesh, e, N);
-            real_t v_elem = material_->GetElementMaxVelocity(e);
-            real_t dt_max_elem = cfl_factor * dist_min / v_elem;
-            if (dt_max_elem < min_dt_local) min_dt_local = dt_max_elem;
+        for (const auto& src : config_->GetAllSources()) {
+            f_source = std::max(f_source, src.wavelet.frequency);
         }
-        MPI_Allreduce(&min_dt_local, &dt_cfl, 1, MFEM_MPI_REAL_T, MPI_MIN, comm_);
-        cfl_ratio = runner_.Dt() / dt_cfl;
-
-        auto all_sources = config_->GetAllSources();
-        for (const auto& src : all_sources) {
-            if (src.frequency > f_source) f_source = src.frequency;
-        }
-        if (f_source > 0) {
-            int ngll = N + 1;
-            real_t min_ppw_local = std::numeric_limits<real_t>::max();
-            for (int e = 0; e < mesh.GetNE(); e++) {
-                real_t h = mesh.GetElementSize(e, 2);
-                real_t v_elem = material_->GetElementMinVelocity(e);
-                real_t ppw_elem = v_elem * ngll / (f_source * h);
-                if (ppw_elem < min_ppw_local) min_ppw_local = ppw_elem;
-            }
-            MPI_Allreduce(&min_ppw_local, &ppw_achieved, 1,
-                          MFEM_MPI_REAL_T, MPI_MIN, comm_);
-        }
+        // const_cast: MFEM's GetElementSize/GetElementTransformation are
+        // non-const but logically read-only.
+        const auto stats = BuildDomainStats<Dim>(
+            const_cast<SimulationComponents<Dim>&>(fwd_.comp), *fwd_.material,
+            config_->GetCflFactor(), f_source, comm_);
+        dt_cfl = stats.dt_cfl;
+        cfl_ratio = fwd_.runner.Dt() / dt_cfl;
+        ppw_achieved = stats.ppw_achieved;
         has_cfl_info = true;
     }
 
@@ -212,74 +175,32 @@ void SimulationFacade<Dim>::WriteSummaryToFile(const std::string& filepath,
     // Gather MPI collective data BEFORE the IsRoot() check
     // GetGlobalNE() and GlobalTrueVSize() are MPI collectives - all ranks must call
     long long global_ne = 0;
-    if (components_.HasMesh()) {
-        global_ne = components_.Mesh().GetGlobalNE();
+    if (fwd_.comp.HasMesh()) {
+        global_ne = fwd_.comp.Mesh().GetGlobalNE();
     }
     HYPRE_BigInt global_dofs = 0;
-    if (components_.HasFESpaces()) {
-        global_dofs = components_.FES().GlobalTrueVSize();
+    if (fwd_.comp.HasFESpaces()) {
+        global_dofs = fwd_.comp.FES().GlobalTrueVSize();
     }
 
     // Compute CFL and Resolution info (MPI collective operations)
     real_t h_min = 0.0, h_max = 0.0;
-    real_t v_max = 0.0, v_min = 0.0;
     real_t dt_cfl = 0.0;
     real_t ppw_achieved = 0.0;
     real_t f_source = 0.0;
     bool has_cfl_info = false;
 
     if (mesh_ready_ && material_ready_ && config_) {
-        // Get h_min and h_max (MPI collective)
-        real_t h_min_local = std::numeric_limits<real_t>::max();
-        real_t h_max_local = 0.0;
-        for (int e = 0; e < components_.Mesh().GetNE(); e++) {
-            real_t h = components_.Mesh().GetElementSize(e, 1);
-            if (h < h_min_local) h_min_local = h;
-            if (h > h_max_local) h_max_local = h;
+        for (const auto& src : config_->GetAllSources()) {
+            f_source = std::max(f_source, src.wavelet.frequency);
         }
-        MPI_Allreduce(&h_min_local, &h_min, 1, MFEM_MPI_REAL_T, MPI_MIN, comm_);
-        MPI_Allreduce(&h_max_local, &h_max, 1, MFEM_MPI_REAL_T, MPI_MAX, comm_);
-
-        // Get velocities (MPI collective)
-        real_t v_max_local = material_->GetMaxVelocity();
-        real_t v_min_local = material_->GetMinVelocity();
-        MPI_Allreduce(&v_max_local, &v_max, 1, MFEM_MPI_REAL_T, MPI_MAX, comm_);
-        MPI_Allreduce(&v_min_local, &v_min, 1, MFEM_MPI_REAL_T, MPI_MIN, comm_);
-
-        // CFL: Per-element evaluation using actual GLL point distances
-        // dt_max = CFL * min_gll_dist / v_elem
-        // Find minimum dt_max across all elements (most restrictive)
-        int N = components_.Order();
-        real_t cfl_factor = config_->GetCflFactor();
-        real_t min_dt_local = std::numeric_limits<real_t>::max();
-        for (int e = 0; e < components_.Mesh().GetNE(); e++) {
-            real_t dist_min = ComputeElementMinGLLDistance<Dim>(components_.Mesh(), e, N);
-            real_t v_elem = material_->GetElementMaxVelocity(e);
-            real_t dt_max_elem = cfl_factor * dist_min / v_elem;
-            if (dt_max_elem < min_dt_local) min_dt_local = dt_max_elem;
-        }
-        MPI_Allreduce(&min_dt_local, &dt_cfl, 1, MFEM_MPI_REAL_T, MPI_MIN, comm_);
-
-        // Resolution: Per-element PPW = v_elem * NGLL / (f * h_elem)
-        // Find minimum PPW across all elements
-        auto all_sources = config_->GetAllSources();
-        for (const auto& src : all_sources) {
-            if (src.frequency > f_source) {
-                f_source = src.frequency;
-            }
-        }
-        if (f_source > 0) {
-            int ngll = N + 1;
-            real_t min_ppw_local = std::numeric_limits<real_t>::max();
-            for (int e = 0; e < components_.Mesh().GetNE(); e++) {
-                real_t h = components_.Mesh().GetElementSize(e, 2);
-                real_t v_elem = material_->GetElementMinVelocity(e);
-                real_t ppw_elem = v_elem * ngll / (f_source * h);
-                if (ppw_elem < min_ppw_local) min_ppw_local = ppw_elem;
-            }
-            MPI_Allreduce(&min_ppw_local, &ppw_achieved, 1, MFEM_MPI_REAL_T, MPI_MIN, comm_);
-        }
-
+        const auto stats = BuildDomainStats<Dim>(
+            const_cast<SimulationComponents<Dim>&>(fwd_.comp), *fwd_.material,
+            config_->GetCflFactor(), f_source, comm_);
+        h_min = stats.h_min;
+        h_max = stats.h_max;
+        dt_cfl = stats.dt_cfl;
+        ppw_achieved = stats.ppw_achieved;
         has_cfl_info = true;
     }
 
@@ -308,14 +229,14 @@ void SimulationFacade<Dim>::WriteSummaryToFile(const std::string& filepath,
     ofs << "========================================\n\n";
 
     // Material info
-    if (material_) {
-        ofs << "Material: " << MaterialTypeToString(material_->GetType()) << "\n";
+    if (fwd_.material) {
+        ofs << "Material: " << MaterialTypeToString(fwd_.material->GetType()) << "\n";
         ofs << std::fixed << std::setprecision(2);
-        ofs << "  Vmax: " << material_->GetMaxVelocity() << " m/s, ";
-        ofs << "Vmin: " << material_->GetMinVelocity() << " m/s\n";
-        if (material_->HasAttenuation()) {
-            ofs << "  Attenuation: enabled (f0=" << material_->AttenuationF0()
-                << " Hz, " << material_->AttenuationNumUnits() << " SLS units)\n";
+        ofs << "  Vmax: " << fwd_.material->GetMaxVelocity() << " m/s, ";
+        ofs << "Vmin: " << fwd_.material->GetMinVelocity() << " m/s\n";
+        if (fwd_.material->HasAttenuation()) {
+            ofs << "  Attenuation: enabled (f0=" << fwd_.material->AttenuationF0()
+                << " Hz, " << fwd_.material->AttenuationNumUnits() << " SLS units)\n";
         } else {
             ofs << "  Attenuation: disabled\n";
         }
@@ -324,7 +245,7 @@ void SimulationFacade<Dim>::WriteSummaryToFile(const std::string& filepath,
 
     // Discretization
     ofs << "\nDiscretization:\n";
-    ofs << "  Order: " << components_.Order() << "\n";
+    ofs << "  Order: " << fwd_.comp.Order() << "\n";
     if (global_ne > 0) {
         ofs << "  Elements: " << global_ne << "\n";
     }
@@ -333,14 +254,14 @@ void SimulationFacade<Dim>::WriteSummaryToFile(const std::string& filepath,
     }
 
     // Sources
-    if (sources_ && sources_->NumSources() > 0) {
-        ofs << "\nSources: " << sources_->NumSources() << " total\n";
+    if (fwd_.sources && fwd_.sources->NumSources() > 0) {
+        ofs << "\nSources: " << fwd_.sources->NumSources() << " total\n";
     }
 
     // Receivers
-    if (receivers_ && receivers_->NumReceivers() > 0) {
-        ofs << "\nReceivers: " << receivers_->NumReceivers() << " total\n";
-        const auto& all_receivers = receivers_->GetAllReceivers();
+    if (fwd_.receivers && fwd_.receivers->NumReceivers() > 0) {
+        ofs << "\nReceivers: " << fwd_.receivers->NumReceivers() << " total\n";
+        const auto& all_receivers = fwd_.receivers->GetAllReceivers();
         std::vector<std::pair<std::string, int>> type_counts;
         for (const auto& entry : all_receivers) {
             int count = static_cast<int>(entry.second.size());
@@ -359,10 +280,10 @@ void SimulationFacade<Dim>::WriteSummaryToFile(const std::string& filepath,
     }
 
     // Operator info
-    if (op_) {
+    if (fwd_.op) {
         ofs << "\nOperator:\n";
         std::ostringstream op_oss;
-        op_->PrintInfo(op_oss);
+        fwd_.op->PrintInfo(op_oss);
         // Indent each line
         std::string line;
         std::istringstream op_iss(op_oss.str());
@@ -373,9 +294,9 @@ void SimulationFacade<Dim>::WriteSummaryToFile(const std::string& filepath,
 
     // Time stepping
     ofs << "\nTime stepping:\n";
-    ofs << "  dt: " << runner_.Dt() << " s\n";
-    ofs << "  nt: " << runner_.NumSteps() << "\n";
-    ofs << "  Simulation time: " << runner_.Dt() * runner_.NumSteps() << " s\n";
+    ofs << "  dt: " << fwd_.runner.Dt() << " s\n";
+    ofs << "  nt: " << fwd_.runner.NumSteps() << "\n";
+    ofs << "  Simulation time: " << fwd_.runner.Dt() * fwd_.runner.NumSteps() << " s\n";
 
     // CFL and Resolution
     if (has_cfl_info) {
@@ -383,7 +304,7 @@ void SimulationFacade<Dim>::WriteSummaryToFile(const std::string& filepath,
         ofs << std::fixed << std::setprecision(2);
         ofs << "  h_min: " << h_min << " m, h_max: " << h_max << " m\n";
         ofs << "  CFL dt_max: " << std::scientific << std::setprecision(4) << dt_cfl << " s";
-        real_t cfl_ratio = runner_.Dt() / dt_cfl;
+        real_t cfl_ratio = fwd_.runner.Dt() / dt_cfl;
         ofs << " (dt/dt_max = " << std::fixed << std::setprecision(2) << cfl_ratio << ")\n";
         if (ppw_achieved > 0) {
             ofs << "  PPW: " << std::fixed << std::setprecision(1) << ppw_achieved
@@ -391,6 +312,10 @@ void SimulationFacade<Dim>::WriteSummaryToFile(const std::string& filepath,
         }
         ofs << std::defaultfloat;
     }
+
+    ofs << "\n";
+    scales_.Print(ofs);
+    ofs << "Flush-to-zero: " << (FlushToZeroEnabled() ? "on" : "off") << "\n";
 
     // Parallel configuration
     ofs << "\nParallel configuration:\n";
@@ -405,7 +330,7 @@ void SimulationFacade<Dim>::WriteSummaryToFile(const std::string& filepath,
     ofs << "  IO time:     " << timing.io_time << " s\n";
     ofs << "  Total time:  " << timing.total_time << " s\n";
     if (timing.run_time > 0) {
-        int nt = runner_.NumSteps();
+        int nt = fwd_.runner.NumSteps();
         ofs << "  Steps/sec:   " << std::fixed << std::setprecision(4)
             << (nt / timing.run_time) << "\n";
         ofs << "  Time/step:   " << std::fixed << std::setprecision(4)
@@ -430,43 +355,15 @@ void SimulationFacade<Dim>::WriteSummaryToFile(const std::string& filepath,
 // =============================================================================
 
 template<int Dim>
-real_t SimulationFacade<Dim>::GetCFLTimeStep(real_t cfl_factor) {
-    MFEM_VERIFY(mesh_ready_, "Mesh must be set up for CFL calculation");
-    MFEM_VERIFY(material_ready_, "Material must be set up for CFL calculation");
-
-    // Per-element CFL evaluation using actual GLL point distances 
-    // dt_max = CFL * min_gll_dist / v_elem
-    auto& mesh = components_.Mesh();
-    int ne = mesh.GetNE();
-    int N = components_.Order();
-
-    real_t min_dt_local = std::numeric_limits<real_t>::max();
-    for (int e = 0; e < ne; e++) {
-        real_t dist_min = ComputeElementMinGLLDistance<Dim>(mesh, e, N);
-        real_t v_elem = material_->GetElementMaxVelocity(e);
-        real_t dt_max_elem = cfl_factor * dist_min / v_elem;
-        if (dt_max_elem < min_dt_local) {
-            min_dt_local = dt_max_elem;
-        }
-    }
-
-    // Get global minimum dt_max
-    real_t dt_cfl;
-    MPI_Allreduce(&min_dt_local, &dt_cfl, 1, MFEM_MPI_REAL_T, MPI_MIN, comm_);
-
-    return dt_cfl;
-}
-
-template<int Dim>
 bool SimulationFacade<Dim>::CheckCFL(real_t cfl_factor, bool abort_on_violation) {
     // Delegate to the shared helper used by CoupledSimulationFacade too
-    // (include/util/CFLReport.hpp). Label left empty for single-physics
+    // (include/simulation/CFLReport.hpp). Label left empty for single-physics
     // runs so the stderr tag stays "[CFL]" exactly as before.
     return CheckCFLOnSubmesh<Dim>(
-        components_.Mesh(),
-        components_.Order(),
-        *material_,
-        runner_.Dt(),
+        fwd_.comp.Mesh(),
+        fwd_.comp.Order(),
+        *fwd_.material,
+        fwd_.runner.Dt(),
         cfl_factor,
         comm_,
         /*label=*/"",
@@ -483,79 +380,10 @@ bool SimulationFacade<Dim>::CheckWavelengthSampling(real_t f_max, real_t ppw_req
     MFEM_VERIFY(mesh_ready_, "Mesh must be set up for wavelength sampling check");
     MFEM_VERIFY(material_ready_, "Material must be set up for wavelength sampling check");
 
-    // Per-element PPW check using per-element minimum velocity
-    auto& mesh = components_.Mesh();
-    int ne = mesh.GetNE();
-    int N = components_.Order();
-    int ngll = N + 1;
-
-    int local_insufficient_count = 0;
-    real_t worst_ppw_local = std::numeric_limits<real_t>::max();
-    int worst_element_local = -1;
-    real_t worst_h_local = 0.0;
-    real_t worst_v_local = 0.0;
-
-    for (int e = 0; e < ne; e++) {
-        real_t h = mesh.GetElementSize(e, 2);  // type=2 for h_max of element
-
-        // Get minimum velocity for this specific element
-        real_t v_elem = material_->GetElementMinVelocity(e);
-        real_t lambda_elem = v_elem / f_max;
-
-        // PPW for this element using element-local velocity
-        real_t ppw_elem = ngll * lambda_elem / h;
-
-        if (ppw_elem < ppw_required) {
-            local_insufficient_count++;
-            if (ppw_elem < worst_ppw_local) {
-                worst_ppw_local = ppw_elem;
-                worst_element_local = e;
-                worst_h_local = h;
-                worst_v_local = v_elem;
-            }
-        }
-    }
-
-    // Gather global statistics
-    int global_insufficient_count = 0;
-    MPI_Allreduce(&local_insufficient_count, &global_insufficient_count, 1, MPI_INT, MPI_SUM, comm_);
-
-    bool sufficient = (global_insufficient_count == 0);
-
-    if (!sufficient && warn_on_insufficient) {
-        // Find globally worst PPW
-        struct { double ppw; int rank; } local_worst, global_worst;
-        local_worst.ppw = (worst_ppw_local < std::numeric_limits<real_t>::max())
-                          ? worst_ppw_local : 1e30;
-        int myrank;
-        MPI_Comm_rank(comm_, &myrank);
-        local_worst.rank = myrank;
-        MPI_Allreduce(&local_worst, &global_worst, 1, MPI_DOUBLE_INT, MPI_MINLOC, comm_);
-
-        if (IsRoot()) {
-            std::cerr << "[Resolution] WARNING: Wavelength sampling insufficient!\n";
-            std::cerr << "[Resolution]   Elements with PPW < " << ppw_required << ": "
-                      << global_insufficient_count << "\n";
-            std::cerr << "[Resolution]   Consider: refining mesh or lowering source frequency.\n";
-        }
-
-        // Report worst element details from the rank that has it
-        if (myrank == global_worst.rank && worst_element_local >= 0) {
-            // Get centroid of worst element
-            Vector centroid(Dim);
-            mesh.GetElementCenter(worst_element_local, centroid);
-            std::cerr << "[Resolution]   Worst element: local_id=" << worst_element_local
-                      << ", PPW=" << worst_ppw_local
-                      << ", h=" << worst_h_local << "m"
-                      << ", v_min=" << worst_v_local << "m/s"
-                      << ", centroid=(" << centroid(0);
-            if (Dim >= 2) std::cerr << ", " << centroid(1);
-            if (Dim >= 3) std::cerr << ", " << centroid(2);
-            std::cerr << ")\n";
-        }
-    }
-
-    return sufficient;
+    // The shared helper, as the coupled facade uses (WavelengthReport.hpp).
+    return CheckWavelengthSamplingOnSubmesh<Dim>(
+        fwd_.comp.Mesh(), fwd_.comp.Order(), *fwd_.material, f_max,
+        ppw_required, comm_, /*label=*/"", warn_on_insufficient);
 }
 
 
@@ -565,9 +393,9 @@ bool SimulationFacade<Dim>::CheckWavelengthSampling(real_t f_max, real_t ppw_req
 
 template<int Dim>
 void SimulationFacade<Dim>::RecordReceivers() {
-    if (receivers_ready_ && receivers_) {
+    if (receivers_ready_ && fwd_.receivers) {
         int buffer_steps = config_ ? config_->GetReceiverBufferSteps() : 0;
-        receivers_->Record(runner_.CurrentStep(), buffer_steps);
+        fwd_.receivers->Record(fwd_.runner.CurrentStep(), buffer_steps);
     }
 }
 

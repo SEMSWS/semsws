@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SrcRecvLoaders.hpp
  * @brief Source/Receiver loader functions from YamlConfig
@@ -19,19 +20,6 @@ namespace SEM {
 
 using namespace mfem;
 
-// =============================================================================
-// Source Loading
-// =============================================================================
-
-/**
- * @brief Create source time function from SourceDef
- * @param src Source definition from YAML
- * @param nt Number of time steps
- * @param dt Time step
- * @param ncomp Number of components (2 for 2D force, 1 for scalar)
- * @return Source time function
- */
-SourceTimeFunction CreateSTF(const SourceDef& src, int nt, real_t dt, int ncomp);
 
 // =============================================================================
 // Receiver Loading
@@ -47,13 +35,27 @@ SourceTimeFunction CreateSTF(const SourceDef& src, int nt, real_t dt, int ncomp)
  * @param dt Time step
  * @return Pointer to receiver array (caller owns memory)
  */
+/**
+ * @param parent  the mesh boundaries are named and measured on, or null for
+ *                `fes`'s own.
+ *
+ * Not `fes`'s mesh on a coupled run: that is a ParSubMesh, which carries none
+ * of the parent's names, and cutting a surface out of one comes back the right
+ * size and the wrong shape. The parent has the names and the geometry; the
+ * numbers it gives are the ones the submesh inherited, so a point placed on the
+ * parent's boundary is on the submesh's too.
+ */
 ReceiverArray* LoadReceivers(
     const YamlConfig& config,
     ParFiniteElementSpace& fes,
-    MPI_Comm* comm,
+    MPI_Comm comm,
     DomainType domain,
     int nt,
-    real_t dt);
+    real_t dt,
+    /// The mesh whose boundary names a `relative_to` resolves against. Null
+    /// means `fes`'s own; a coupled run must pass the parent, because a
+    /// ParSubMesh carries none of the names.
+    const mfem::ParMesh* parent = nullptr);
 
 }  // namespace SEM
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Generate a minimal GMSH 2D mesh with two Physical Surfaces for the
 fluid-solid coupling probe. 2D analogue of generate_probe_mesh.py

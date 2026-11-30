@@ -1,36 +1,17 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file ParaViewWavefieldWriter.cpp
  * @brief Implementation of ParaViewWavefieldWriter
  */
 
 #include "io/ParaViewWavefieldWriter.hpp"
+#include "util/Directories.hpp"
 
+#include <filesystem>
 #include <sstream>
 #include <iomanip>
 
-#ifndef __linux__
-#include <direct.h>
-#define mkdir(path, mode) _mkdir(path)
-#else
-#include <sys/stat.h>
-#endif
-
 namespace SEM {
-
-namespace {
-
-bool CreateDirectory(const std::string& path) {
-#ifdef __linux__
-    if (mkdir(path.c_str(), 0755) == 0 || errno == EEXIST) {
-#else
-    if (_mkdir(path.c_str()) == 0 || errno == EEXIST) {
-#endif
-        return true;
-    }
-    return false;
-}
-
-}  // anonymous namespace
 
 // =============================================================================
 // Constructor
@@ -49,7 +30,7 @@ void ParaViewWavefieldWriter::Init(ParMesh& mesh, int total_steps, MPI_Comm comm
 
     // Create base output directory (MFEM DataCollection creates subdirs)
     if (rank_ == 0) {
-        CreateDirectory(output_dir_);
+        MakeDirectories(output_dir_);
     }
     MPI_Barrier(comm);
 
@@ -65,13 +46,18 @@ void ParaViewWavefieldWriter::Init(ParMesh& mesh, int total_steps, MPI_Comm comm
 // Deferred initialization (needs FESpace from actual GridFunction)
 // =============================================================================
 
-void ParaViewWavefieldWriter::InitCollection(const ParGridFunction* u) {
+void ParaViewWavefieldWriter::InitCollection(const ParGridFunction* u, int source_id) {
     if (initialized_ || !u) return;
 
     ParFiniteElementSpace* fes = u->ParFESpace();
     ParMesh* mesh = fes->GetParMesh();
 
-    pv_dc_ = std::make_unique<ParaViewDataCollection>("paraview", mesh);
+    // One collection per shot: paraview_NNNN/ beside paraview/ for a run
+    // without a shot id.
+    const std::string prefix = ShotPrefix(source_id);
+    pv_dc_ = std::make_unique<ParaViewDataCollection>(
+        prefix.empty() ? std::string("paraview")
+                       : "paraview_" + prefix.substr(0, prefix.size() - 1), mesh);
     pv_dc_->SetPrefixPath(output_dir_ + "/wavefield");
     pv_dc_->SetLevelsOfDetail(opts_.refinement);
     pv_dc_->SetHighOrderOutput(true);
@@ -90,13 +76,11 @@ void ParaViewWavefieldWriter::InitCollection(const ParGridFunction* u) {
         pv_dc_->RegisterField("displacement", u_copy_.get());
     }
     if (opts_.write_pressure) {
-        // For acoustic: u is scalar pressure. Reuse u_copy_ with "pressure" name.
-        // If displacement is also registered (shouldn't happen), pressure gets its own copy.
-        if (!u_copy_) {
-            u_copy_ = std::make_unique<ParGridFunction>(fes);
-            *u_copy_ = 0.0;
-        }
-        pv_dc_->RegisterField("pressure", u_copy_.get());
+        // An acoustic run's unknown is phi; its pressure is -phi_tt
+        // (PressureField), the PS its receivers record.
+        p_copy_ = std::make_unique<ParGridFunction>(fes);
+        *p_copy_ = 0.0;
+        pv_dc_->RegisterField("pressure", p_copy_.get());
     }
     if (opts_.write_velocity) {
         v_copy_ = std::make_unique<ParGridFunction>(fes);
@@ -131,7 +115,7 @@ void ParaViewWavefieldWriter::Write(int step, real_t time,
                                      int source_id) {
     // Deferred initialization on first write
     if (!initialized_) {
-        InitCollection(u);
+        InitCollection(u, source_id);
     }
     if (!pv_dc_) return;
 
@@ -148,6 +132,9 @@ void ParaViewWavefieldWriter::Write(int step, real_t time,
     }
     if (a_copy_ && a) {
         a_copy_->GridFunction::operator=(*a);
+    }
+    if (p_copy_ && a) {
+        p_copy_->Set(-1.0, *a);
     }
 
     pv_dc_->SetCycle(step);

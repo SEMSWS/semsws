@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file ParaViewWavefieldWriter.hpp
  * @brief ParaView VTK wavefield output using MFEM's ParaViewDataCollection
@@ -61,7 +62,7 @@ public:
     void Finalize() override;
 
 private:
-    void InitCollection(const ParGridFunction* u);
+    void InitCollection(const ParGridFunction* u, int source_id);
     static VTKFormat ParseVTKFormat(const std::string& fmt);
 
     std::string output_dir_;
@@ -76,6 +77,7 @@ private:
     std::unique_ptr<ParGridFunction> u_copy_;
     std::unique_ptr<ParGridFunction> v_copy_;
     std::unique_ptr<ParGridFunction> a_copy_;
+    std::unique_ptr<ParGridFunction> p_copy_;   ///< -a: the pressure
 };
 
 }  // namespace SEM

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Regression gate for multi-component fluid-solid topologies.
 
@@ -42,11 +43,13 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
 import numpy as np
 import pytest
+from conftest import sim_timeout  # noqa: E402
 
 
 TEST_DIR        = Path(__file__).parent
@@ -75,18 +78,8 @@ DT, NT      = 2.0e-4, 1500
 
 
 @pytest.fixture(scope="module")
-def main_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "semsws",   # CMake build dir
-        build_dir / "bin" / "semsws",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"semsws not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
+def main_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "semsws")
 
 
 @pytest.fixture(scope="module")
@@ -134,7 +127,7 @@ def _write_yaml(yaml_path: Path, mesh_name: str) -> None:
             sides: []
             thickness: 0.0
             alpha: 0.0
-          dirichlet: [11]
+          dirichlet: []
         sources:
           list:
             - id: 1
@@ -162,6 +155,14 @@ def _write_yaml(yaml_path: Path, mesh_name: str) -> None:
     yaml_path.write_text(yaml_text)
 
 
+def tag_interface_exe(main_exe: Path) -> Path:
+    """`tag_interface` sits beside semsws in whatever tree built it."""
+    here = Path(main_exe).resolve().parent / "tag_interface"
+    if here.exists():
+        return here
+    raise AssertionError(f"tag_interface not found beside {main_exe}")
+
+
 @pytest.fixture(scope="module")
 def multi_inclusion_run(tmp_path_factory, main_exe, gmsh_available,
                         mpi_cmd, request):
@@ -174,7 +175,7 @@ def multi_inclusion_run(tmp_path_factory, main_exe, gmsh_available,
     mesh_file = work / "multi_inclusion.msh"
     centers_arg = ";".join(f"{cx},{cy}" for cx, cy in INCLUSION_CENTERS)
     subprocess.run(
-        ["python3", str(GENERATE_SCRIPT),
+        [sys.executable, str(GENERATE_SCRIPT),
          "--output", str(mesh_file),
          "--lx", str(LX), "--lz", str(LZ),
          "--mesh-size", "40.0",
@@ -183,8 +184,21 @@ def multi_inclusion_run(tmp_path_factory, main_exe, gmsh_available,
         check=True, capture_output=True, text=True,
     )
 
+    # GMSH carries physical *names*; MFEM's reader for that format keeps only
+    # the numbers, so a .msh can never arrive with a named `fluid_solid`
+    # boundary however it was tagged. tag_interface exists for exactly this:
+    # it finds the faces with fluid on one side and solid on the other, gives
+    # each a boundary element and the name the coupled run looks for, and
+    # writes MFEM v1.3 without moving a vertex.
+    tagged = work / "multi_inclusion.mesh"
+    subprocess.run(
+        [str(tag_interface_exe(main_exe)), "--between", "1:2",
+         str(mesh_file), str(tagged)],
+        check=True, capture_output=True, text=True,
+    )
+
     yaml_file = work / "coupled.yaml"
-    _write_yaml(yaml_file, mesh_file.name)
+    _write_yaml(yaml_file, tagged.name)
     (work / "out").mkdir(exist_ok=True)
 
     if mpi_cmd == "srun":
@@ -193,7 +207,7 @@ def multi_inclusion_run(tmp_path_factory, main_exe, gmsh_available,
     else:
         cmd = [mpi_cmd, "-np", str(np_procs), str(main_exe),
                "--config", str(yaml_file)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(600),
                           cwd=work)
     assert proc.returncode == 0, (
         f"semsws exited {proc.returncode}\n"

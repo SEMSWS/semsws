@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """`run:` section of the user YAML, parsed into a typed RunConfig dataclass.
 
 The driver reads `run:`, builds a Runner from it, and strips the `run:` key
@@ -6,14 +7,15 @@ from the per-shot YAML before passing it to SEMSWS C++.
 
 from __future__ import annotations
 
+import difflib
 import os
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Literal, Optional, Union
+from typing import Literal, Optional, Sequence, Union, get_args
 
 Scheduler = Literal["local", "slurm", "pjm", "pbs", "lsf", "manual"]
-Launcher = Literal["local", "mpirun", "mpiexec", "srun", "pjm"]
+Launcher = Literal["auto", "local", "mpirun", "mpiexec", "srun", "pjm"]
 DeviceKind = Literal["cpu", "cuda", "hip"]
 
 # Free-form value accepted for `run.nodes`. Resolved by
@@ -24,6 +26,8 @@ NodesSpec = Union[list[str], str, None]
 @dataclass
 class BindingBlock:
     """`run.binding:` sub-section."""
+    #: By launcher (`local`, `mpirun`, `mpiexec`, `srun`, `pjm`), not by
+    #: scheduler: a config may carry several sites', and the run's is read.
     extra_launcher_args: dict[str, list[str]] = field(default_factory=dict)
     rank_wrapper: Optional[list[str]] = None
     extra_env: dict[str, str] = field(default_factory=dict)
@@ -39,7 +43,18 @@ class RunConfig:
     device_kind: DeviceKind = "cpu"
     shots_per_job: int = 1
     numa_aware: bool = False
+    #: `cores` pins every rank to its slot's CPUs (rankfile, the default);
+    #: `none` leaves placement to the OS -- for several drivers sharing one
+    #: host without their own CPU ranges, at the cost of the isolation. Under
+    #: srun it is `--cpu-bind=none`; pjm has no such launch and refuses it.
+    bind: str = "cores"
+    #: Open MPI only. False (default) launches with `--mca btl ^sm`: shared
+    #: memory off, which avoids an Open MPI bug when many mpiruns start on one
+    #: node at once (see launchers/openmpi.py) at the price of intra-node TCP.
+    #: True keeps shared memory, for one launch per node.
+    shared_memory_btl: bool = False
     binding: BindingBlock = field(default_factory=BindingBlock)
+    #: The environment every launch is started in: shots, tools, preflights.
     env: dict[str, str] = field(default_factory=dict)
     # Allocation overrides — work uniformly across all schedulers.
     # Honored by `detect_allocation` when set; otherwise the scheduler's
@@ -50,121 +65,166 @@ class RunConfig:
 
     @classmethod
     def from_dict(cls, d: dict) -> "RunConfig":
-        if "binary" not in d:
+        """The block as written: a key that is none, and a value of another
+        type, is refused, since either would leave its setting at the default
+        without a word."""
+        block = _Block("run", d, [f.name for f in fields(cls)])
+        if d.get("binary") is None:
             raise ValueError("run.binary is required")
-        scheduler = d.get("scheduler", "local")
-        if scheduler not in ("local", "slurm", "pjm", "pbs", "lsf", "manual"):
-            raise ValueError(
-                f"run.scheduler must be one of "
-                f"local|slurm|pjm|pbs|lsf|manual, got {scheduler!r}")
-        device_kind = d.get("device_kind", "cpu")
-        if device_kind not in ("cpu", "cuda", "hip"):
-            raise ValueError(
-                f"run.device_kind must be one of cpu|cuda|hip, "
-                f"got {device_kind!r}")
+        scheduler = block.one_of("scheduler", get_args(Scheduler)) or "local"
+        launcher = block.one_of("launcher", get_args(Launcher))
+        bind = block.one_of("bind", ("cores", "none")) or "cores"
+        if bind == "none" and "pjm" == (scheduler if launcher in (None, "auto")
+                                         else launcher):
+            raise ValueError("run.bind: none has no effect under the pjm launcher, whose "
+                             "vcoordfile is the placement; leave it out")
 
-        launcher = d.get("launcher")
-        if launcher is not None and launcher not in (
-                "local", "mpirun", "mpiexec", "srun", "pjm"):
-            raise ValueError(
-                f"run.launcher must be one of "
-                f"local|mpirun|mpiexec|srun|pjm, got {launcher!r}")
-
-        ranks = int(d.get("ranks_per_shot", 1))
-        if ranks < 1:
-            raise ValueError("run.ranks_per_shot must be >= 1")
-        cpus_per_rank = int(d.get("cpus_per_rank", 1))
-        if cpus_per_rank < 1:
-            raise ValueError("run.cpus_per_rank must be >= 1")
-        shots_per_job = int(d.get("shots_per_job", 1))
-        if shots_per_job < 1:
-            raise ValueError("run.shots_per_job must be >= 1")
-        numa_aware = bool(d.get("numa_aware", False))
-
-        b = d.get("binding", {}) or {}
-        if not isinstance(b, dict):
-            raise ValueError("run.binding must be a mapping")
-        binding = BindingBlock(
-            extra_launcher_args={
-                k: list(v) for k, v in (b.get("extra_launcher_args") or {}).items()
-            },
-            rank_wrapper=(list(b["rank_wrapper"])
-                          if b.get("rank_wrapper") is not None else None),
-            extra_env={str(k): str(v)
-                       for k, v in (b.get("extra_env") or {}).items()},
-        )
-
-        env = {str(k): str(v) for k, v in (d.get("env") or {}).items()}
-
-        nodes_raw = d.get("nodes")
-        if nodes_raw is not None and not isinstance(nodes_raw, (list, str)):
+        nodes = block.get("nodes")
+        if isinstance(nodes, list):
+            # Dedupe (preserve order). Symmetric with _resolve_nodes for
+            # string inputs — every node source ends up unique by the
+            # time the runner sees it.
+            nodes = list(dict.fromkeys(str(x) for x in nodes))
+        elif nodes is not None and not isinstance(nodes, str):
             raise ValueError(
                 "run.nodes must be a list, a string (path / compressed "
                 "nodelist / comma list), or omitted"
             )
-        if isinstance(nodes_raw, list):
-            # Dedupe (preserve order). Symmetric with _resolve_nodes for
-            # string inputs — every node source ends up unique by the
-            # time the runner sees it.
-            seen: set[str] = set()
-            nodes_value: NodesSpec = []
-            for x in nodes_raw:
-                xs = str(x)
-                if xs not in seen:
-                    seen.add(xs)
-                    nodes_value.append(xs)
-        else:
-            nodes_value = nodes_raw
-
-        ranks_per_node = (
-            int(d["ranks_per_node"]) if d.get("ranks_per_node") is not None else None
-        )
-        if ranks_per_node is not None and ranks_per_node < 1:
-            raise ValueError("run.ranks_per_node must be >= 1 when set")
-        cpus_per_node = (
-            int(d["cpus_per_node"]) if d.get("cpus_per_node") is not None else None
-        )
-        if cpus_per_node is not None and cpus_per_node < 1:
-            raise ValueError("run.cpus_per_node must be >= 1 when set")
-
-        if scheduler == "manual" and (
-            nodes_value is None
-            or ranks_per_node is None
-            or cpus_per_node is None
-        ):
+        ranks_per_node = block.count("ranks_per_node")
+        cpus_per_node = block.count("cpus_per_node")
+        if scheduler == "manual" and None in (nodes, ranks_per_node, cpus_per_node):
             raise ValueError(
                 "run.scheduler=manual requires run.nodes, run.ranks_per_node, "
                 "and run.cpus_per_node to be set"
             )
 
+        b = _Block("run.binding", block.mapping("binding"),
+                   [f.name for f in fields(BindingBlock)])
         return cls(
             binary=_resolve_binary(d["binary"]),
-            scheduler=scheduler,    # type: ignore[arg-type]
-            launcher=launcher,      # type: ignore[arg-type]
-            ranks_per_shot=ranks,
-            cpus_per_rank=cpus_per_rank,
-            device_kind=device_kind,    # type: ignore[arg-type]
-            shots_per_job=shots_per_job,
-            numa_aware=numa_aware,
-            binding=binding,
-            env=env,
-            nodes=nodes_value,
+            scheduler=scheduler,
+            launcher=launcher,
+            ranks_per_shot=block.count("ranks_per_shot") or 1,
+            cpus_per_rank=block.count("cpus_per_rank") or 1,
+            device_kind=block.one_of("device_kind", get_args(DeviceKind)) or "cpu",
+            shots_per_job=block.count("shots_per_job") or 1,
+            numa_aware=block.switch("numa_aware"),
+            bind=bind,
+            shared_memory_btl=block.switch("shared_memory_btl"),
+            binding=BindingBlock(
+                extra_launcher_args=_launcher_args(b),
+                rank_wrapper=b.strings("rank_wrapper"),
+                extra_env=b.environment("extra_env"),
+            ),
+            env=block.environment("env"),
+            nodes=nodes,
             ranks_per_node=ranks_per_node,
             cpus_per_node=cpus_per_node,
         )
 
+    def launch_env(self) -> dict[str, str]:
+        """The environment a launcher is started in: this process's, with
+        `run.env` over it."""
+        return {**os.environ, **self.env}
+
     def effective_launcher(self) -> Launcher:
-        """Default launcher per scheduler when `launcher:` is omitted."""
-        if self.launcher is not None:
-            return self.launcher
-        return {
-            "local": "local",
-            "slurm": "srun",
-            "pjm": "pjm",
-            "pbs": "mpirun",
-            "lsf": "mpirun",
-            "manual": "mpirun",
-        }[self.scheduler]
+        """`run.launcher` as a concrete name. Left out or `auto`, it follows
+        the scheduler where that has its own launcher (srun, pjm) and
+        otherwise the MPI on PATH: Open MPI's `mpirun`, Intel MPI's
+        `mpiexec`."""
+        from ..runner.launchers import resolve_launcher
+        return resolve_launcher(self.scheduler, self.launcher)  # type: ignore[return-value]
+
+
+class _Block:
+    """A mapping of the config, read by key and type."""
+
+    def __init__(self, name: str, d: object, keys: Sequence[str]) -> None:
+        if not isinstance(d, dict):
+            raise ValueError(f"{name} must be a mapping, got {d!r}")
+        self.name, self.d = name, d
+        for k in d:
+            if k not in keys:
+                raise ValueError(unknown_key(f"{name}.{k}", str(k), keys))
+
+    def get(self, key: str):
+        return self.d.get(key)
+
+    def _wrong(self, key: str, must: str) -> ValueError:
+        return ValueError(f"{self.name}.{key} must be {must}, got {self.get(key)!r}")
+
+    def one_of(self, key: str, words: Sequence[str]) -> Optional[str]:
+        v = self.get(key)
+        if v is not None and v not in words:
+            raise self._wrong(key, f"one of {'|'.join(words)}")
+        return v
+
+    def count(self, key: str) -> Optional[int]:
+        """A whole number of at least 1, or one written as text: what an
+        environment variable in the config leaves."""
+        v = self.get(key)
+        if isinstance(v, str) and v.strip().isdecimal():
+            v = int(v)
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise self._wrong(key, "a whole number")
+        if v < 1:
+            raise self._wrong(key, ">= 1")
+        return v
+
+    def switch(self, key: str) -> bool:
+        v = self.get(key)
+        if v is None:
+            return False
+        if not isinstance(v, bool):
+            raise self._wrong(key, "true or false")
+        return v
+
+    def mapping(self, key: str) -> dict:
+        v = self.get(key)
+        if v is not None and not isinstance(v, dict):
+            raise self._wrong(key, "a mapping")
+        return v or {}
+
+    def strings(self, key: str) -> Optional[list[str]]:
+        v = self.get(key)
+        if v is None:
+            return None
+        if not isinstance(v, list) or any(isinstance(x, (bool, list, dict)) or x is None
+                                          for x in v):
+            raise self._wrong(key, "a list of words")
+        return [str(x) for x in v]
+
+    def environment(self, key: str) -> dict[str, str]:
+        """Variables by name. A YAML true would reach the program as `True`."""
+        out = {}
+        for k, v in self.mapping(key).items():
+            if isinstance(v, bool) or not isinstance(v, (str, int, float)):
+                raise ValueError(f"{self.name}.{key}.{k} must be text or a number "
+                                 f"(quote it), got {v!r}")
+            out[str(k)] = str(v)
+        return out
+
+
+def unknown_key(name: str, key: str, keys: Sequence[str]) -> str:
+    near = difflib.get_close_matches(key, keys, n=1, cutoff=0.5)
+    return (f"{name} is not a key"
+            + (f"; did you mean {near[0]}?" if near else "")
+            + f" (keys: {', '.join(keys)})")
+
+
+def _launcher_args(binding: _Block) -> dict[str, list[str]]:
+    """`binding.extra_launcher_args`, by launcher. `slurm` is another name of
+    `srun`, the only one it had here."""
+    from ..runner.launchers import LAUNCHERS
+    names = [n for n in LAUNCHERS if n != "auto"] + ["slurm"]
+    block = _Block("run.binding.extra_launcher_args",
+                   binding.mapping("extra_launcher_args"), names)
+    if {"slurm", "srun"} <= set(block.d):
+        raise ValueError("run.binding.extra_launcher_args: slurm and srun are one "
+                         "launcher and both are given; keep srun")
+    return {k: block.strings(k) or [] for k in block.d}
 
 
 def _resolve_binary(raw: object) -> Path:

@@ -1,0 +1,26 @@
+name: Whole Earth with a model of one's own -- the mesh
+
+# The same mesh as 2_prem_spheroid.mesh.yaml, under its own name. A model on a
+# lattice does not change how a mesh is cut: `mesh.model` still decides where
+# the bands are and what velocity each radius was resolved for, and PREM still
+# does that here. The user's model lives inside one of those bands and the
+# mesher never sees it.
+#
+# So the mesh could have been reused. It is rebuilt instead because the record
+# beside it names the config it came from, and a mesh whose .plan points at a
+# different example is a mesh nobody can check.
+
+simulation:
+  order: 4
+
+mesh:
+  type: cubed_sphere
+  model: prem
+  ellipticity: true
+  file: 5_geographic_model.mesh
+  max_freq: 0.004
+  ppw: 5.0
+  cubed_sphere:
+    domain: ball
+    n_along: 16
+    geometry_order: 2

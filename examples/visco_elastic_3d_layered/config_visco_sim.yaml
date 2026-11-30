@@ -12,7 +12,7 @@ mesh:
   type: prepart_mfem
   prepart_mfem:
     directory: mesh
-    nparts: 64
+    n_parts: 64
   ppw: 5
   max_freq: 5.6
 material:

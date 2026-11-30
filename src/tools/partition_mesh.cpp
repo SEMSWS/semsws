@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file partition_mesh.cpp
  * @brief Tool to partition a serial mesh into multiple files for memory-efficient loading
@@ -8,78 +9,82 @@
  *
  * Usage:
  *   # Partition external mesh file
- *   ./partition_mesh -n 64 mesh.gmsh output_dir/
+ *   ./partition_mesh --parts 64 mesh.gmsh output_dir/
  *
  *   # Generate and partition internal Cartesian mesh
- *   ./partition_mesh -n 64 --internal --size 1000,500,500 --elements 100,50,50 output_dir/
+ *   ./partition_mesh --parts 64 --internal --size 1000,500,500 --elements 100,50,50 output_dir/
  *
  *   # With Cartesian partitioning (no METIS required)
- *   ./partition_mesh -n 64 -p cartesian -g 4,4,4 mesh.gmsh output_dir/
+ *   ./partition_mesh --parts 64 --method cartesian --grid 4,4,4 mesh.gmsh output_dir/
  */
 
+#include "util/CoupledPartition.hpp"
+#include "util/Directories.hpp"
+#include "util/MeshPartWriter.hpp"
+#include "config/ConfigLoaders.hpp"
+#include "geo/MeshProvenance.hpp"
+#include "ToolArgs.hpp"
+#include "ToolMain.hpp"
+
 #include <mfem.hpp>
+
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <iomanip>
 #include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <vector>
 #include <sys/stat.h>
 
 using namespace mfem;
 
-void PrintUsage(const char* prog) {
-    std::cout << "Usage: " << prog << " [options] <mesh_file> <output_dir>\n"
-              << "       " << prog << " [options] --internal <output_dir>\n\n"
-              << "Options:\n"
-              << "  -n <nparts>        Number of partitions (required)\n"
-              << "  -p <method>        Partitioning method: 'metis' (default) or 'cartesian'\n"
-              << "  -g <nx,ny,nz>      Cartesian partition grid (required if -p cartesian)\n"
-              << "  -h, --help         Show this help message\n\n"
-              << "Output files: mesh.mesh.000000, mesh.mesh.000001, ...\n\n"
-              << "Internal mesh options (used with --internal):\n"
-              << "  --dim <2|3>        Dimension (default: 3)\n"
-              << "  --origin <x,y,z>   Origin coordinates (default: 0,0,0)\n"
-              << "  --size <lx,ly,lz>  Domain size (required with --internal)\n"
-              << "  --elements <nx,ny,nz>  Number of elements (required with --internal)\n\n"
-              << "Examples:\n"
-              << "  # Partition Gmsh mesh into 64 parts using METIS\n"
-              << "  " << prog << " -n 64 domain.msh partitions/\n\n"
-              << "  # Generate and partition 3D Cartesian mesh\n"
-              << "  " << prog << " -n 64 --internal --size 1000,500,500 --elements 100,50,50 partitions/\n\n"
-              << "  # Use Cartesian partitioning (4x4x4 = 64 parts)\n"
-              << "  " << prog << " -n 64 -p cartesian -g 4,4,4 domain.msh partitions/\n";
-}
 
-bool ParseIntArray(const char* str, int* arr, int size) {
-    char* copy = strdup(str);
-    char* token = strtok(copy, ",");
-    for (int i = 0; i < size && token; i++) {
-        arr[i] = atoi(token);
-        token = strtok(nullptr, ",");
-    }
-    free(copy);
+const char* const kUsage =
+    "Usage: partition_mesh [options] <mesh_file> <output_dir>\n"
+    "       partition_mesh [options] --internal <output_dir>\n"
+    "\n"
+    "Options:\n"
+    "  --parts, -n <nparts>       Number of partitions (required)\n"
+    "  --method, -p <method>      Partitioning method: 'metis' (default), 'cartesian', or\n"
+    "                             'metis_coupled' (balances fluid and solid, keeps the\n"
+    "                             interface's element pairs together)\n"
+    "  --fluid-attributes <a,..>  Element attributes of the fluid (required with, and only\n"
+    "                             with, --method metis_coupled)\n"
+    "  --grid, -g <nx,ny[,nz]>    Cartesian partition grid, one count per axis of the\n"
+    "                             mesh (required with, and only with, --method cartesian)\n"
+    "  -h, --help                 Show this help message\n"
+    "\n"
+    "Output files: mesh.mesh.000000, mesh.mesh.000001, ...\n"
+    "\n"
+    "Internal mesh options (only with --internal):\n"
+    "  --dim <2|3>        Dimension (default: 3)\n"
+    "  --origin <x,y,z>   Origin coordinates (default: 0,0,0)\n"
+    "  --size <lx,ly,lz>  Domain size (required with --internal)\n"
+    "  --elements <nx,ny,nz>  Number of elements (required with --internal)\n"
+    "  --attr-y-threshold <h> Attribute 1 for elements centred at or above\n"
+    "                     height h, 2 below (the vertical: y in 2D, z in 3D)\n"
+    "\n"
+    "Examples:\n"
+    "  # Partition Gmsh mesh into 64 parts using METIS\n"
+    "  partition_mesh --parts 64 domain.msh partitions/\n"
+    "\n"
+    "  # Generate and partition 3D Cartesian mesh\n"
+    "  partition_mesh --parts 64 --internal --size 1000,500,500 --elements 100,50,50 partitions/\n"
+    "\n"
+    "  # Use Cartesian partitioning (4x4x4 = 64 parts)\n"
+    "  partition_mesh --parts 64 --method cartesian --grid 4,4,4 domain.msh partitions/\n";
+
+/// Up to three entries of a comma list into `arr`; the rest keep their
+/// defaults. False when the list is longer.
+template <typename T, typename U>
+bool CopyUpTo3(const std::vector<U>& list, T* arr) {
+    if (list.size() > 3) return false;
+    for (std::size_t i = 0; i < list.size(); i++) arr[i] = static_cast<T>(list[i]);
     return true;
 }
 
-bool ParseRealArray(const char* str, real_t* arr, int size) {
-    char* copy = strdup(str);
-    char* token = strtok(copy, ",");
-    for (int i = 0; i < size && token; i++) {
-        arr[i] = atof(token);
-        token = strtok(nullptr, ",");
-    }
-    free(copy);
-    return true;
-}
-
-bool DirectoryExists(const std::string& path) {
-    struct stat info;
-    return stat(path.c_str(), &info) == 0 && (info.st_mode & S_IFDIR);
-}
-
-bool CreateDirectory(const std::string& path) {
-    return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
-}
 
 void WritePartitionInfo(const std::string& output_dir, int nparts,
                         const std::string& method,
@@ -105,10 +110,11 @@ void WritePartitionInfo(const std::string& output_dir, int nparts,
     ofs << "  source: " << (use_internal ? "internal" : "external") << "\n";
 
     ofs.close();
+    if (!ofs) { throw std::runtime_error("cannot write " + info_file); }
     std::cout << "Wrote partition info to: " << info_file << std::endl;
 }
 
-int main(int argc, char* argv[]) {
+static int Main(int argc, char* argv[]) {
     // Default values
     int nparts = 0;
     std::string method = "metis";
@@ -129,95 +135,84 @@ int main(int argc, char* argv[]) {
     std::string input_file;
     std::string output_dir;
 
-    // Parse command line
-    for (int i = 1; i < argc; i++) {
-        std::string arg = argv[i];
-
-        if (arg == "-h" || arg == "--help") {
-            PrintUsage(argv[0]);
-            return 0;
-        } else if (arg == "-n" && i + 1 < argc) {
-            nparts = atoi(argv[++i]);
-        } else if (arg == "-p" && i + 1 < argc) {
-            method = argv[++i];
-            use_cartesian_partition = (method == "cartesian");
-        } else if (arg == "-g" && i + 1 < argc) {
-            ParseIntArray(argv[++i], partition_grid, 3);
-        } else if (arg == "--internal") {
-            use_internal = true;
-        } else if (arg == "--dim" && i + 1 < argc) {
-            dim = atoi(argv[++i]);
-        } else if (arg == "--origin" && i + 1 < argc) {
-            ParseRealArray(argv[++i], origin, 3);
-        } else if (arg == "--size" && i + 1 < argc) {
-            ParseRealArray(argv[++i], size, 3);
-        } else if (arg == "--elements" && i + 1 < argc) {
-            ParseIntArray(argv[++i], elements, 3);
-        } else if (arg == "--attr-y-threshold" && i + 1 < argc) {
-            attr_y_threshold = atof(argv[++i]);
-            attr_y_set = true;
-        } else if (arg[0] != '-') {
-            if (use_internal) {
-                output_dir = arg;
-            } else if (input_file.empty()) {
-                input_file = arg;
-            } else {
-                output_dir = arg;
+    std::vector<int> grid_list, elements_list, fluid_list;
+    std::vector<double> origin_list, size_list;
+    std::vector<std::string> positional;
+    SEM::ToolArgs args("partition_mesh", argc, argv);
+    args.Usage(kUsage);
+    // -n, -p and -g are the driver's spellings (semsws_driver preflight).
+    args.Add({"--parts", "-n"}, nparts);
+    args.Add({"--method", "-p"}, method);
+    args.Add({"--grid", "-g"}, grid_list);
+    args.Add({"--fluid-attributes"}, fluid_list);
+    args.Flag({"--internal"}, use_internal);
+    args.Add({"--dim"}, dim);
+    args.Add({"--origin"}, origin_list);
+    args.Add({"--size"}, size_list);
+    args.Add({"--elements"}, elements_list);
+    args.Add({"--attr-y-threshold"}, attr_y_threshold);
+    args.Positional(positional);
+    if (!args.Parse()) { return args.ExitCode(); }
+    use_cartesian_partition = (method == "cartesian");
+    const bool coupled_partition = (method == "metis_coupled");
+    if (method != "metis" && !use_cartesian_partition && !coupled_partition) {
+        return args.Fail("--method must be metis, cartesian or metis_coupled (got " + method + ")");
+    }
+    if (coupled_partition != !fluid_list.empty()) {
+        return args.Fail("--method metis_coupled and --fluid-attributes go together");
+    }
+    // An option that only one mode reads is refused in the other, rather than
+    // taken and ignored.
+    if (args.Given("--grid") && !use_cartesian_partition) {
+        return args.Fail("--grid is for --method cartesian");
+    }
+    if (use_cartesian_partition && grid_list.empty()) {
+        return args.Fail("--method cartesian needs --grid");
+    }
+    if (!use_internal) {
+        for (const char* opt : {"--dim", "--origin", "--size", "--elements"}) {
+            if (args.Given(opt)) {
+                return args.Fail(std::string(opt) + " describes an --internal mesh; "
+                                 "a mesh file has its own");
             }
-        } else {
-            std::cerr << "Unknown option: " << arg << std::endl;
-            PrintUsage(argv[0]);
-            return 1;
         }
+    } else if (dim != 2 && dim != 3) {
+        return args.Fail("--dim must be 2 or 3 (got " + std::to_string(dim) + ")");
+    }
+    attr_y_set = args.Given("--attr-y-threshold");
+    if (!CopyUpTo3(grid_list, partition_grid)) return args.Fail("--grid takes at most 3 entries");
+    if (!CopyUpTo3(origin_list, origin)) return args.Fail("--origin takes at most 3 entries");
+    if (!CopyUpTo3(size_list, size)) return args.Fail("--size takes at most 3 entries");
+    if (!CopyUpTo3(elements_list, elements)) return args.Fail("--elements takes at most 3 entries");
+    if (use_internal) {
+        if (positional.size() > 1) return args.Fail("--internal takes one positional argument, <output_dir>");
+        if (positional.size() == 1) output_dir = positional[0];
+    } else {
+        if (positional.size() > 2) return args.Fail("expected <mesh_file> <output_dir>");
+        if (positional.size() >= 1) input_file = positional[0];
+        if (positional.size() == 2) output_dir = positional[1];
     }
 
-    // Validate arguments
     if (nparts < 1) {
-        std::cerr << "Error: Number of partitions (-n) is required and must be >= 1\n";
-        return 1;
+        return args.Fail("--parts is required and must be 1 or more");
     }
-
     if (output_dir.empty()) {
-        std::cerr << "Error: Output directory is required\n";
-        return 1;
+        return args.Fail("the output directory is required");
     }
-
     if (!use_internal && input_file.empty()) {
-        std::cerr << "Error: Input mesh file is required (or use --internal)\n";
-        return 1;
+        return args.Fail("a mesh file is required (or --internal)");
     }
-
     if (use_internal) {
         if (size[0] <= 0 || size[1] <= 0 || (dim == 3 && size[2] <= 0)) {
-            std::cerr << "Error: --size is required with --internal\n";
-            return 1;
+            return args.Fail("--size is required with --internal, every entry positive");
         }
         if (elements[0] <= 0 || elements[1] <= 0 || (dim == 3 && elements[2] <= 0)) {
-            std::cerr << "Error: --elements is required with --internal\n";
-            return 1;
-        }
-    }
-
-    if (use_cartesian_partition) {
-        int total = partition_grid[0] * partition_grid[1];
-        if (dim == 3) total *= partition_grid[2];
-        if (total != nparts) {
-            std::cerr << "Error: partition_grid product (" << total
-                      << ") must equal nparts (" << nparts << ")\n";
-            return 1;
-        }
-    }
-
-    // Create output directory
-    if (!DirectoryExists(output_dir)) {
-        if (!CreateDirectory(output_dir)) {
-            std::cerr << "Error: Cannot create output directory: " << output_dir << std::endl;
-            return 1;
+            return args.Fail("--elements is required with --internal, every entry positive");
         }
     }
 
     // Create or load mesh
-    Mesh* mesh = nullptr;
+    std::unique_ptr<Mesh> owned_mesh;
 
     if (use_internal) {
         std::cout << "Generating internal " << dim << "D Cartesian mesh..." << std::endl;
@@ -228,44 +223,54 @@ int main(int argc, char* argv[]) {
         if (dim == 3) std::cout << ", " << elements[2];
         std::cout << "]" << std::endl;
 
-        if (dim == 2) {
-            mesh = new Mesh(Mesh::MakeCartesian2D(
-                elements[0], elements[1],
-                Element::QUADRILATERAL, true, size[0], size[1]));
-        } else {
-            mesh = new Mesh(Mesh::MakeCartesian3D(
-                elements[0], elements[1], elements[2],
-                Element::HEXAHEDRON, size[0], size[1], size[2]));
-        }
-
-        // Apply origin offset
+        // The builder `mesh.type: internal` uses, so these partitions are of
+        // the mesh the run would have built itself.
+        owned_mesh.reset(SEM::MakeInternalMesh(dim, origin, size, elements));
         if (origin[0] != 0.0 || origin[1] != 0.0 || (dim == 3 && origin[2] != 0.0)) {
-            for (int vi = 0; vi < mesh->GetNV(); vi++) {
-                real_t* v = mesh->GetVertex(vi);
-                for (int d = 0; d < dim; d++) {
-                    v[d] += origin[d];
-                }
-            }
             std::cout << "  Origin offset: [" << origin[0] << ", " << origin[1];
             if (dim == 3) std::cout << ", " << origin[2];
             std::cout << "]" << std::endl;
         }
     } else {
         std::cout << "Loading mesh from: " << input_file << std::endl;
-        mesh = new Mesh(input_file.c_str(), 1, 1);
-        dim = mesh->Dimension();
+        owned_mesh = std::make_unique<Mesh>(input_file.c_str(), 1, 1);
+        dim = owned_mesh->Dimension();
     }
+    Mesh* mesh = owned_mesh.get();
+
+    // The grid divides the mesh's own axes, so it is checked once the mesh
+    // -- and with it the dimension -- is known.
+    if (use_cartesian_partition) {
+        int total = 1;
+        bool positive = true;
+        for (int d = 0; d < dim; d++) {
+            total *= partition_grid[d];
+            positive = positive && partition_grid[d] >= 1;
+        }
+        if (static_cast<int>(grid_list.size()) != dim || !positive) {
+            return args.Fail("--grid takes one positive count per axis of the " +
+                             std::to_string(dim) + "D mesh");
+        }
+        if (total != nparts) {
+            return args.Fail("--grid divides the mesh into " + std::to_string(total) +
+                             " parts, and --parts asks for " + std::to_string(nparts));
+        }
+    }
+    SEM::MakeDirectories(output_dir);
 
     std::cout << "Mesh: " << mesh->GetNE() << " elements, "
               << mesh->GetNV() << " vertices, dimension " << dim << std::endl;
 
-    // Set element attributes by y-threshold
+    // Set element attributes by height. The flag says y because it was written
+    // for 2D, where y is the vertical; in 3D the vertical is z, and reading y
+    // there split a 3D mesh along a horizontal axis into "water" and "solid".
     if (attr_y_set) {
         int count_above = 0, count_below = 0;
+        const int vertical = dim - 1;
         for (int ie = 0; ie < mesh->GetNE(); ie++) {
             Vector center;
             mesh->GetElementCenter(ie, center);
-            if (center(1) >= attr_y_threshold) {
+            if (center(vertical) >= attr_y_threshold) {
                 mesh->SetAttribute(ie, 1);  // above threshold (e.g. water)
                 count_above++;
             } else {
@@ -274,13 +279,15 @@ int main(int argc, char* argv[]) {
             }
         }
         mesh->SetAttributes();
-        std::cout << "Set element attributes by y-threshold " << attr_y_threshold
+        std::cout << "Set element attributes by " << (dim == 3 ? "z" : "y")
+                  << "-threshold " << attr_y_threshold
                   << ": attr=1 (" << count_above << " elems), attr=2 ("
                   << count_below << " elems)" << std::endl;
     }
 
     // Create partitioning array
-    int* partitioning = nullptr;
+    std::unique_ptr<int[]> cartesian;
+    SEM::CoupledPartition coupled;
 
     if (use_cartesian_partition) {
         std::cout << "Using Cartesian partitioning: ["
@@ -288,34 +295,58 @@ int main(int argc, char* argv[]) {
         if (dim == 3) std::cout << ", " << partition_grid[2];
         std::cout << "]" << std::endl;
 
-        partitioning = mesh->CartesianPartitioning(partition_grid);
+        cartesian.reset(mesh->CartesianPartitioning(partition_grid));
+    } else if (coupled_partition) {
+        const std::set<int> fluid(fluid_list.begin(), fluid_list.end());
+        coupled = SEM::PartitionCoupled(*mesh, nparts, fluid);
+        if (!coupled.part.empty()) {
+            std::cout << "Partitioned fluid and solid together: " << coupled.stats.ToString()
+                      << "; at most " << coupled.largest_group << " elements kept as one, "
+                      << coupled.loose_faces << " interface faces not tied" << std::endl;
+        } else {
+            method = "metis";
+        }
+        const std::string warning = coupled.Warning();
+        if (!warning.empty()) { std::cerr << "WARNING: " << warning << std::endl; }
     } else {
         std::cout << "Using METIS partitioning with " << nparts << " parts" << std::endl;
         // partitioning = nullptr -> MeshPartitioner will use METIS internally
     }
 
+    // Named attribute sets are carried through — see PrintMeshPartWithSets.
+    if (mesh->attribute_sets.GetAttributeSetNames().size() > 0 ||
+        mesh->bdr_attribute_sets.GetAttributeSetNames().size() > 0) {
+        std::cout << "Carrying named attribute sets into every partition: ";
+        bool first = true;
+        for (const auto& name : mesh->attribute_sets.GetAttributeSetNames()) {
+            std::cout << (first ? "" : ", ") << name;
+            first = false;
+        }
+        for (const auto& name : mesh->bdr_attribute_sets.GetAttributeSetNames()) {
+            std::cout << (first ? "" : ", ") << name;
+            first = false;
+        }
+        std::cout << "\n      (whole, on every partition: ParMesh makes the "
+                     "attribute list global, so the names must be too)"
+                  << std::endl;
+    }
+
     // Create MeshPartitioner
     std::cout << "Partitioning mesh into " << nparts << " parts..." << std::endl;
-    MeshPartitioner partitioner(*mesh, nparts, partitioning);
+    MeshPartitioner partitioner(*mesh, nparts,
+                                coupled.part.empty() ? cartesian.get() : coupled.part.data());
 
     // Write each partition
     MeshPart mesh_part;
     for (int r = 0; r < nparts; r++) {
         partitioner.ExtractPart(r, mesh_part);
 
-        std::ostringstream oss;
-        oss << output_dir << "/mesh.mesh." << std::setfill('0') << std::setw(6) << r;
-        std::string filename = oss.str();
+        const std::string filename = SEM::MeshPartPath(output_dir, r);
 
         std::ofstream ofs(filename);
-        if (!ofs.good()) {
-            std::cerr << "Error: Cannot write to " << filename << std::endl;
-            delete[] partitioning;
-            delete mesh;
-            return 1;
-        }
-        mesh_part.Print(ofs);
+        SEM::PrintMeshPartWithSets(*mesh, mesh_part, ofs);
         ofs.close();
+        if (!ofs) { throw std::runtime_error("cannot write the partition " + filename); }
 
         if ((r + 1) % 100 == 0 || r == nparts - 1) {
             std::cout << "  Written " << (r + 1) << "/" << nparts << " partitions\r" << std::flush;
@@ -327,17 +358,37 @@ int main(int argc, char* argv[]) {
     WritePartitionInfo(output_dir, nparts, method, use_internal, *mesh,
                        use_cartesian_partition ? partition_grid : nullptr);
 
-    // Cleanup
-    delete[] partitioning;
-    delete mesh;
+    // And carry forward how the mesh was built, if the mesh it came from said.
+    // Partitioning changes nothing about the model, the ellipticity or the
+    // shape, and the standard route to a large run passes through here -- so
+    // without this the record would be gone in exactly the workflow it matters
+    // most in. The parts are mesh.mesh.NNNNNN, so their record is mesh.mesh.plan.
+    // An internal mesh has none, and a plan left in the directory goes.
+    {
+        const std::string parts_stem = SEM::MeshPartStem(output_dir);
+        std::ostringstream note;
+        note << "Partitioned into " << nparts << " parts by " << method;
+        if (SEM::CarryMeshProvenance(input_file, parts_stem, note.str())) {
+            std::cout << "Carried the build record to: "
+                      << SEM::PlanPathForMesh(parts_stem) << std::endl;
+        } else if (!use_internal) {
+            std::cout << "No build record beside " << input_file
+                      << "; the parts carry none either" << std::endl;
+        }
+    }
 
     std::cout << "Done! Partitioned mesh files written to: " << output_dir << "/" << std::endl;
+    // The key is prepart_mfem, which is what the config validator accepts.
     std::cout << "\nTo use in SEMSWS config:\n";
     std::cout << "  mesh:\n";
-    std::cout << "    type: partitioned\n";
-    std::cout << "    partitioned:\n";
+    std::cout << "    type: prepart_mfem\n";
+    std::cout << "    prepart_mfem:\n";
     std::cout << "      directory: \"" << output_dir << "\"\n";
-    std::cout << "      nparts: " << nparts << "\n";
+    std::cout << "      n_parts: " << nparts << "\n";
 
     return 0;
+}
+
+int main(int argc, char* argv[]) {
+    return SEM::RunToolMain(argc, argv, Main);
 }

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Quantitative 2D fluid-solid coupling benchmark with the OPPOSITE layout:
 fluid on TOP, solid on BOTTOM (inverts the +y interface normal compared
@@ -17,6 +18,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+
+from interface_tagging import name_the_interface
+from conftest import sim_timeout  # noqa: E402
 
 
 TEST_DIR = Path(__file__).parent
@@ -50,23 +54,14 @@ SEMSWS_TO_SPECFEM_COMP = {"x": "X", "y": "Z"}
 
 
 @pytest.fixture(scope="module")
-def main_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "semsws",   # CMake build dir
-        build_dir / "bin" / "semsws",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"semsws not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
+def main_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "semsws")
 
 
 @pytest.fixture(scope="module")
-def run_semsws_oposite(tmp_path_factory, main_exe: Path, mpi_cmd: str,
-                       np_procs: int, device_type: str, request) -> Path:
+def run_semsws_oposite(tmp_path_factory, main_exe: Path, build_dir: Path,
+                       mpi_cmd: str, np_procs: int, device_type: str,
+                       request) -> Path:
     """Copy the opposite-layout coupled inputs into a tmp workspace and
     run SEMSWS once for the module. Returns the receiver output dir.
 
@@ -85,6 +80,7 @@ def run_semsws_oposite(tmp_path_factory, main_exe: Path, mpi_cmd: str,
     assert config_src.exists(), f"missing config overlay: {config_src}"
     shutil.copy(config_src, work / "coupled.yaml")
     shutil.copy(DATA_DIR / "probe.msh", work / "probe.msh")
+    name_the_interface(work, build_dir)
     # SEMSWS YAML writes into ./results (not ./out for this benchmark).
     (work / "results").mkdir(exist_ok=True)
 
@@ -94,7 +90,7 @@ def run_semsws_oposite(tmp_path_factory, main_exe: Path, mpi_cmd: str,
     else:
         cmd = ["mpirun", "-np", str(np_procs), str(main_exe),
                "--config", "coupled.yaml"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(600),
                           cwd=work)
     assert proc.returncode == 0, (
         f"SEMSWS exited {proc.returncode}\n"

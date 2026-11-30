@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 from spack.package import *
 
 
@@ -12,11 +13,12 @@ class Semsws(CMakePackage, CudaPackage, ROCmPackage):
     homepage = "https://github.com/SEMSWS/semsws"
     git = "https://github.com/SEMSWS/semsws.git"
 
-    license("BSD-3-Clause", checked_by="kota-mukumoto")
+    license("GPL-3.0-or-later", checked_by="kota-mukumoto")
 
     maintainers("kota-mukumoto")
 
     version("main", branch="main")
+    version("0.2.0", tag="v0.2.0")
     version("0.1.0", tag="v0.1.0")
 
     variant("precision",
@@ -35,6 +37,14 @@ class Semsws(CMakePackage, CudaPackage, ROCmPackage):
     variant("tests",
             default=False,
             description="Build C++ unit tests")
+    variant("fftw",
+            default=False,
+            description="Build the cross-correlation FWI misfit against FFTW3. "
+                        "FFTW is GPL and SEMSWS is BSD-3, so this is off by "
+                        "default. Note the link is not confined to the CC code "
+                        "path: every SEMSWS executable links the `sem` "
+                        "interface target, so +fftw puts libfftw3 into every "
+                        "installed binary, mesh tools included.")
 
     # GPU variants are mutually exclusive: ROCmPackage and CudaPackage each
     # add their own +rocm / +cuda variant. Make them conflict explicitly.
@@ -52,10 +62,12 @@ class Semsws(CMakePackage, CudaPackage, ROCmPackage):
     depends_on("mpi")
 
     # MFEM 4.9+ required: SEMSWS uses mfem::Reshape (scoped via
-    # general/forall.hpp re-include in 4.9) and mfem::future::Dual<>
-    # autodiff. Spack builtin only ships up to 4.8.0; spack-repo/packages/
+    # general/forall.hpp re-include in 4.9). Spack builtin only ships up to 4.8.0; spack-repo/packages/
     # mfem/ adds 4.9.0 as a shadow.
-    depends_on("mfem@4.9:+mpi")
+    # 4.9.1, not 4.9: src/CMakeLists.txt hard-refuses 4.9.0 over
+    # BBoxTensorGridMap, so concretizing to it only defers the failure
+    # to the cmake phase.
+    depends_on("mfem@4.9.1:+mpi")
     # Precision must match across mfem, hypre, and SEMSWS itself.
     depends_on("mfem precision=single", when="precision=single")
     depends_on("mfem precision=double", when="precision=double")
@@ -84,10 +96,26 @@ class Semsws(CMakePackage, CudaPackage, ROCmPackage):
             when="+rocm amdgpu_target={0}".format(_arch),
         )
     depends_on("hdf5+mpi")
-    # SEMSWS only uses ADIOS2 BP5 binary I/O. Variants left at upstream
-    # defaults: the `~xxx` set required to trim engines shifts between
-    # spack stable and develop, and a single missing flag breaks concretization.
-    depends_on("adios2@2.9:+mpi")
+    # SEMSWS only uses ADIOS2 BP5 binary I/O, so the optional compressors and
+    # plugins are switched off: left on, they are most of what a fresh install
+    # builds. This is the largest set that still concretizes with Spack 1.2:
+    # adding ~blosc, ~sst or ~fortran does not, and the set may need adjusting
+    # when the builtin adios2 changes.
+    depends_on("adios2@2.9:+mpi~blosc2~libcatalyst~mgard~sz~sz3~xrootd~zfp~png~bzip2")
+
+    # FFTW precision must match real_t, which MFEM fixes. Spack's fftw builds
+    # float,double by default; pin the one we actually link so a trimmed spec
+    # cannot concretize into a missing library.
+    #
+    # fftw carries precision as a multi-valued variant, not a set of booleans:
+    #     variant("precision", values=any_combination_of(
+    #             "float", "double", "long_double", "quad") ...)
+    # so `+double` / `+float` name no variant at all, and Spack rejects the
+    # directive while concretizing -- including the branch the `when` clause
+    # did not select, which is how `precision=single` still died on `+double`.
+    # Note the value names differ on the two sides: single here is float there.
+    depends_on("fftw@3: precision=double", when="+fftw precision=double")
+    depends_on("fftw@3: precision=float", when="+fftw precision=single")
 
     # GPU variants must propagate to MFEM and arch flags must match.
     depends_on("mfem+cuda", when="+cuda")
@@ -117,7 +145,13 @@ class Semsws(CMakePackage, CudaPackage, ROCmPackage):
             self.define_from_variant("SEM_BUILD_COUPLING_PROBES",
                                      "coupling_probes"),
             self.define_from_variant("SEMSWS_BUILD_TESTS", "tests"),
+            self.define_from_variant("SEM_USE_FFTW", "fftw"),
+            # Spack's compiler wrapper already targets spec.target; a
+            # -march=native on top would tie the install to the build host.
+            self.define("SEM_ARCH_FLAGS", "none"),
         ]
+        if spec.satisfies("+fftw"):
+            args.append(self.define("FFTW_ROOT", spec["fftw"].prefix))
         if spec.satisfies("+cuda"):
             cuda_archs = spec.variants["cuda_arch"].value
             args.append(

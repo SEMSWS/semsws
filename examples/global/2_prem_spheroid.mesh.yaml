@@ -1,0 +1,23 @@
+name: Whole Earth on the spheroid, with attenuation -- the mesh
+
+simulation:
+  order: 4
+
+mesh:
+  type: cubed_sphere
+  # The 1D model the mesh is cut against, and the direction a station's
+  # latitude and longitude point in. Its depth is measured from the mesh's
+  # own free surface, not from this model's surface radius -- with relief
+  # the two differ by the relief. Read by the mesher and by the run alike.
+  model: prem
+  # No default: a mesh file does not record whether it was stretched onto
+  # the spheroid, and a wrong guess puts every station up to 14 km from
+  # where it belongs.
+  ellipticity: true
+  file: 2_prem_spheroid.mesh
+  max_freq: 0.004
+  ppw: 5.0
+  cubed_sphere:
+    domain: ball
+    n_along: 16
+    geometry_order: 2

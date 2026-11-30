@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Run CoupledSimulationFacade end-to-end with source and receiver both placed
 in the fluid submesh; verify the recorded pressure trace shows an arrival
 at the expected physical time (distance / vp_fluid). Exercises the
@@ -16,32 +17,17 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from mesher_probe import fluid_over_solid
+from conftest import sim_timeout  # noqa: E402
+
 
 TEST_DIR = Path(__file__).parent
 GENERATE_SCRIPT = TEST_DIR / "generate_probe_mesh.py"
 
 
 @pytest.fixture(scope="module")
-def probe_exe(build_dir: Path) -> Path:
-    candidates = [
-        build_dir / "src" / "coupling_probe_facade",   # CMake build dir
-        build_dir / "bin" / "coupling_probe_facade",   # Spack install prefix
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    pytest.skip(
-        f"coupling_probe_facade not found in any of: "
-        + ", ".join(str(c) for c in candidates)
-    )
-
-
-@pytest.fixture(scope="module")
-def gmsh_available() -> None:
-    try:
-        import gmsh  # noqa: F401
-    except ImportError:
-        pytest.skip("gmsh python module not installed")
+def probe_exe(build_dir: Path, find_binary) -> Path:
+    return find_binary(build_dir, "coupling_probe_facade")
 
 
 # Physical parameters shared between YAML generation and expected-arrival
@@ -70,17 +56,13 @@ def _expected_arrival_time() -> float:
 
 
 @pytest.fixture(scope="module")
-def workspace(tmp_path_factory, gmsh_available, request) -> tuple[Path, Path, Path]:
+def workspace(tmp_path_factory, build_dir, request) -> tuple[Path, Path, Path]:
     keep = bool(request.config.getoption("--keep-results"))
     work = tmp_path_factory.mktemp("coupling_waveform")
-    mesh_file = work / "probe.msh"
-    subprocess.run(
-        ["python3", str(GENERATE_SCRIPT),
-         "--output", str(mesh_file),
-         "--lx", str(LX), "--ly", str(LY), "--lz", str(LZ),
-         "--nx", "6", "--ny", "3", "--nz-half", "4"],
-        check=True, capture_output=True, text=True,
-    )
+    mesh_file = fluid_over_solid(build_dir, work, "facade_waveform",
+                            lx=LX, ly=LY, lz=LZ,
+                            nx=6, ny=3,
+                            nz_half=4)
 
     # Order-4 on this mesh gives ~5 GLL per wavelength at f=10 Hz in fluid.
     yaml_text = textwrap.dedent(f"""\
@@ -207,7 +189,7 @@ def test_coupled_facade_fluid_only_arrival(
         cmd = [mpi_cmd, "-np", str(np_procs), str(probe_exe),
                "--config", str(yaml_file), "--dim", "3", "--run"]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=sim_timeout(300),
                           cwd=yaml_file.parent)
     assert proc.returncode == 0, (
         f"exited {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

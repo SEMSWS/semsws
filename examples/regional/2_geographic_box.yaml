@@ -1,0 +1,61 @@
+name: A chunk covering a geographic box
+#
+# The same mesher aimed at a box read off a map instead of at a centre and a
+# width. A chunk is bounded by great circles and a box by parallels, so a box
+# can only be covered and never matched -- the mesher reports the overhang so
+# it is a number rather than a surprise.
+#
+#   sphere_mesh --config 2_geographic_box.mesh.yaml
+#   mpirun -np 4 semsws --config 2_geographic_box.yaml
+
+simulation:
+  dimension: 3
+  order: 4
+  dt: 0.02
+  steps: 20000
+  cfl_factor: 0.3
+  directory: ./box
+  log_interval: 2000
+  summary_file: summary.txt
+
+mesh:
+  type: cubed_sphere
+  file: 2_geographic_box.mesh
+  max_freq: 0.05
+  ppw: 5.0
+material:
+  type: isotropic_elastic
+  format: radial_1d
+  model: prem
+  ellipticity: false
+
+boundary:
+  absorbing:
+    geometry: spherical
+    sides: [bottom, front, right, back, left]
+    thickness: 200000.0
+    alpha: 8.0
+  dirichlet: []
+
+sources:
+  list:
+  - type: moment_tensor
+    latitude: 38.3
+    longitude: 142.4
+    depth: 24000.0
+    moment_tensor: {Mrr: 1.0e18, Mtt: 0.0, Mpp: 0.0,
+                    Mrt: 0.0, Mrp: 1.0e18, Mtp: 0.0}
+    wavelet: {type: ricker, frequency: 0.05, delay: 25.0, amplitude: 1.0}
+
+receivers:
+  output:
+    formats: [ascii]
+    frame: zne
+    filename: seismograms
+  type: [VEL]
+  list:
+  - {name: MAJO, latitude: 36.55, longitude: 138.20, depth: 0.0}
+  - {name: TSK,  latitude: 36.21, longitude: 140.11, depth: 0.0}
+
+device:
+  type: cpu

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Plot GMT xyz cross-section files for 3D acoustic visualization test.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // hdf5_reader_mpi_test — each rank opens the same HDF5 file with an
 // independent read-only handle and reads a disjoint subset of channels via
 // hyperslabs. Validates that Phase-3 of ObservedData works on serial HDF5
@@ -16,14 +17,7 @@ using namespace SEM;
 using sem_test::MakeBasic2DSpec;
 using sem_test::WriteFixture;
 
-#define REQUIRE(expr) do { \
-    if (!(expr)) { \
-        std::fprintf(stderr, "[rank %d] FAIL %s:%d: %s\n", \
-                     g_rank, __FILE__, __LINE__, #expr); \
-        MPI_Abort(MPI_COMM_WORLD, 1); \
-    } \
-} while (0)
-
+#include "Require.hpp"
 static int g_rank = 0;
 
 int main(int argc, char** argv) {
@@ -114,7 +108,7 @@ int main(int argc, char** argv) {
             REQUIRE(res.has_weight);
             for (int i = 0; i < N; ++i) {
                 REQUIRE(res.data[i]   == 7.0f  + 0.125f * i);
-                REQUIRE(res.weight[i] == 0.25f + 0.1f   * i);
+                REQUIRE(res.weight[i] == 0.25f + 0.0625f * i);
             }
         } else {
             REQUIRE(!"unexpected (receiver,type) combination");

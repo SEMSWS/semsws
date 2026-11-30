@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Strict directory layout for a semsws-driver run.
 
 A `Layout` instance owns a single workdir and exposes named accessors for
@@ -96,11 +97,15 @@ class Layout:
                 return matches[0]
         return d / "seismograms.h5"
 
+    # The runner names these `<shot_key>.stdout.log` inside the shot's own
+    # directory, and these two said `stdout.log` -- a path that has never
+    # existed. `test_run_smoke` reads one of them and skips itself when the
+    # solver is not built, so nothing noticed.
     def shot_stdout(self, shot_id: int) -> Path:
-        return self.shot_dir(shot_id) / "stdout.log"
+        return self.shot_dir(shot_id) / f"{self.shot_key(shot_id)}.stdout.log"
 
     def shot_stderr(self, shot_id: int) -> Path:
-        return self.shot_dir(shot_id) / "stderr.log"
+        return self.shot_dir(shot_id) / f"{self.shot_key(shot_id)}.stderr.log"
 
     # ---- create skeleton ------------------------------------------------
 

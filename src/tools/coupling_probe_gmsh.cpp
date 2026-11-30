@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Probe: verify GMSH Physical Volume -> MFEM attribute inheritance and
 // ParSubMesh::CreateFromDomain behaviour. Emits KEY=VALUE lines so the
 // pytest driver can assert on them without parsing free-form output.
 //
 // Usage:
-//   mpirun -np N coupling_probe_gmsh --mesh test.msh \
+//   mpirun -np N coupling_probe_gmsh --mesh test.msh
 //                                    [--fluid-attr 1] [--solid-attr 2]
+
+#include "ToolArgs.hpp"
+#include "ToolMain.hpp"
 
 #include <mfem.hpp>
 #include <fstream>
@@ -80,7 +84,7 @@ static void PrintBdrAttrSet(const char* label, const ParMesh& pmesh) {
     }
 }
 
-int main(int argc, char* argv[]) {
+static int Main(int argc, char* argv[]) {
     Mpi::Init(argc, argv);
     Hypre::Init();
 
@@ -89,20 +93,16 @@ int main(int argc, char* argv[]) {
     int fluid_attr = 1;
     int solid_attr = 2;
 
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--mesh" && i + 1 < argc) mesh_file = argv[++i];
-        else if (a == "--dump-dir" && i + 1 < argc) dump_dir = argv[++i];
-        else if (a == "--fluid-attr" && i + 1 < argc) fluid_attr = std::stoi(argv[++i]);
-        else if (a == "--solid-attr" && i + 1 < argc) solid_attr = std::stoi(argv[++i]);
-    }
-
+    SEM::ToolArgs args("coupling_probe_gmsh", argc, argv);
+    args.Usage("Usage: coupling_probe_gmsh --mesh FILE.msh "
+               "[--fluid-attr 1] [--solid-attr 2] [--dump-dir DIR]\n");
+    args.Add({"--mesh"}, mesh_file);
+    args.Add({"--dump-dir"}, dump_dir);
+    args.Add({"--fluid-attr"}, fluid_attr);
+    args.Add({"--solid-attr"}, solid_attr);
+    if (!args.Parse()) { return args.ExitCode(); }
     if (mesh_file.empty()) {
-        if (Mpi::Root()) {
-            std::cerr << "Usage: coupling_probe_gmsh --mesh FILE.msh "
-                         "[--fluid-attr 1] [--solid-attr 2]\n";
-        }
-        return 1;
+        return args.Fail("--mesh is required");
     }
 
     // Load serial mesh (rank 0 path is fine for a probe; ParMesh will redistribute).
@@ -186,4 +186,8 @@ int main(int argc, char* argv[]) {
 
     if (Mpi::Root()) std::cout << "PROBE_OK=1\n";
     return 0;
+}
+
+int main(int argc, char* argv[]) {
+    return SEM::RunToolMain(argc, argv, Main);
 }

@@ -7,8 +7,8 @@ name = "semsws-driver"
 version = "0.2.0"
 description = "Thin run-only driver for SEMSWS large-scale forward / FWI runs"
 requires-python = ">=3.10"
-license = { text = "MIT" }
-authors = [{ name = "kota", email = "4910125mk@gmail.com" }]
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "kota" }]
 dependencies = [
     "numpy>=1.24",
     "pyyaml>=6.0",

@@ -1,0 +1,31 @@
+name: A chunk covering a geographic box -- the mesh
+
+simulation:
+  order: 4
+
+mesh:
+  type: cubed_sphere
+  # The 1D model the mesh is cut against, and the direction a station's
+  # latitude and longitude point in. Its depth is measured from the mesh's
+  # own free surface, not from this model's surface radius -- with relief
+  # the two differ by the relief. Read by the mesher and by the run alike.
+  model: prem
+  # No default: a mesh file does not record whether it was stretched onto
+  # the spheroid, and a wrong guess puts every station up to 14 km from
+  # where it belongs.
+  ellipticity: false
+  file: 2_geographic_box.mesh
+  max_freq: 0.05
+  ppw: 5.0
+  cubed_sphere:
+    domain: chunk
+    # lat_min lat_max lon_min lon_max. Overrides latitude, longitude and the
+    # two widths -- the centre and the extent both follow from the box.
+    box: [30.0, 46.0, 128.0, 146.0]
+    # Added to each of the two widths, so half of it lands on each side. The
+    # run's 200 km sponge is 1.8 degrees at the surface, so 3.6 keeps the box
+    # itself out of the sponge.
+    box_margin: 3.6
+    depth: 700000.0
+    n_along: 0
+    geometry_order: 2

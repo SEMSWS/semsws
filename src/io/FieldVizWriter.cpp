@@ -1,42 +1,31 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file FieldVizWriter.cpp
  * @brief Implementation of FieldVizWriter
  *
- * Logic lifted from MaterialWriter so the runtime-material path and the
- * offline `sem_viz` tool share a single implementation. The only change
- * from the old MaterialWriter is the extra `subdir` argument that lets
- * callers pick the category folder ("material", "kernels", "", …).
+ * Shared by the runtime-material path and the offline `sem_viz` tool. The
+ * `subdir` argument picks the category folder ("material", "kernels", "", …).
  */
 
 #include "io/FieldVizWriter.hpp"
+#include "util/Directories.hpp"
 #include "io/GMTWavefieldWriter.hpp"
 #include "util/PointFinder.hpp"
 
+#include <filesystem>
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
-#include <cerrno>
 #include <cmath>
-
-#ifndef __linux__
-#include <direct.h>
-#define mkdir(path, mode) _mkdir(path)
-#else
-#include <sys/stat.h>
-#endif
+#include <vector>
 
 namespace SEM {
+
+using namespace mfem;
 namespace FieldVizWriter {
 
 namespace {
-
-bool CreateDir(const std::string& path) {
-#ifdef __linux__
-    return (mkdir(path.c_str(), 0755) == 0 || errno == EEXIST);
-#else
-    return (_mkdir(path.c_str()) == 0 || errno == EEXIST);
-#endif
-}
 
 std::string JoinDir(const std::string& base, const std::string& sub) {
     if (sub.empty()) return base;
@@ -97,27 +86,31 @@ void WriteGLVis(const std::string& output_dir,
     int rank = 0;
     MPI_Comm_rank(fields[0].second->ParFESpace()->GetComm(), &rank);
     if (rank == 0) {
-        CreateDir(output_dir);
-        if (!subdir.empty()) CreateDir(cat_dir);
-        CreateDir(glvis_dir);
+        MakeDirectories(output_dir);
+        if (!subdir.empty()) MakeDirectories(cat_dir);
+        MakeDirectories(glvis_dir);
     }
     MPI_Barrier(fields[0].second->ParFESpace()->GetComm());
 
+    // One file per rank, as the wavefield writer does (WavefieldWriter.cpp):
+    // `glvis -np <ranks> -m mesh -g <name>.gf`.
     for (const auto& [name, gf] : fields) {
-        const std::string filename = glvis_dir + "/" + name + ".gf";
-        std::ofstream ofs(filename);
-        if (ofs.good()) {
-            gf->SaveAsOne(ofs);
-        }
+        gf->Save((glvis_dir + "/" + name + ".gf").c_str());
     }
 
     ParMesh* mesh = fields[0].second->ParFESpace()->GetParMesh();
-    mesh->SaveAsOne(glvis_dir + "/mesh.mesh");
+    mesh->Save(glvis_dir + "/mesh");
 }
 
 // =============================================================================
 // WriteGMT
 // =============================================================================
+
+// Points located, gathered and written at a time, about 100 bytes each on every
+// rank: what bounds the peak whatever the grid and the rank count. A model .bp
+// is read with the rank count that wrote it, so the ranks of a node cannot be
+// lowered to fit a large grid.
+constexpr int kGMTBlockPoints = 1 << 18;
 
 void WriteGMT(const std::string& output_dir,
               const std::string& subdir,
@@ -125,189 +118,90 @@ void WriteGMT(const std::string& output_dir,
               const OutputFormatConfig& fmt,
               ParMesh& mesh,
               MPI_Comm comm) {
-    int rank, dim;
+    int rank;
     MPI_Comm_rank(comm, &rank);
-    dim = mesh.Dimension();
+    const int dim = mesh.Dimension();
 
     const std::string cat_dir = JoinDir(output_dir, subdir);
     const std::string gmt_dir = JoinDir(cat_dir, "gmt");
 
     if (rank == 0) {
-        CreateDir(output_dir);
-        if (!subdir.empty()) CreateDir(cat_dir);
-        CreateDir(gmt_dir);
+        MakeDirectories(output_dir);
+        if (!subdir.empty()) MakeDirectories(cat_dir);
+        MakeDirectories(gmt_dir);
     }
     MPI_Barrier(comm);
 
-    std::vector<GMTGrid> grids;
-
     Vector bb_min, bb_max;
     mesh.GetBoundingBox(bb_min, bb_max);
+    const std::vector<GMTGrid> grids = SetupGMTGrids(
+        mesh, fmt.cross_sections, fmt.resolution, bb_min, bb_max, gmt_dir, comm);
 
-    if (dim == 2) {
-        GMTGrid grid;
-        grid.name = "";
-        grid.nx = fmt.resolution[0];
-        grid.ny = fmt.resolution[1];
-        grid.x_min = bb_min(0); grid.x_max = bb_max(0);
-        grid.y_min = bb_min(1); grid.y_max = bb_max(1);
-        grid.npts = grid.nx * grid.ny;
-
-        grid.grid_x.resize(grid.nx);
-        grid.grid_y.resize(grid.ny);
-        for (int i = 0; i < grid.nx; ++i)
-            grid.grid_x[i] = grid.x_min + i * (grid.x_max - grid.x_min) / (grid.nx - 1);
-        for (int j = 0; j < grid.ny; ++j)
-            grid.grid_y[j] = grid.y_min + j * (grid.y_max - grid.y_min) / (grid.ny - 1);
-
-        grid.interp_points.SetSize(dim * grid.npts);
-        int idx = 0;
-        for (int j = 0; j < grid.ny; ++j)
-            for (int i = 0; i < grid.nx; ++i) {
-                grid.interp_points(idx++) = grid.grid_x[i];
-                grid.interp_points(idx++) = grid.grid_y[j];
-            }
-
-        grid.finder = std::make_unique<PointFinder>(comm);
-        grid.finder->Setup(mesh);
-        grid.finder->FindPoints(grid.interp_points);
-        grids.push_back(std::move(grid));
-
-    } else if (dim == 3) {
-        GMTCrossSections cs = fmt.cross_sections;
-        if (cs.Empty()) {
-            const real_t xmid = 0.5 * (bb_min(0) + bb_max(0));
-            const real_t ymid = 0.5 * (bb_min(1) + bb_max(1));
-            const real_t zmid = 0.5 * (bb_min(2) + bb_max(2));
-            cs.yz.push_back(xmid);
-            cs.xz.push_back(ymid);
-            cs.xy.push_back(zmid);
-            if (rank == 0) {
-                MFEM_WARNING("FieldVizWriter::WriteGMT: 3D input without "
-                             "cross_sections; defaulting to mid-plane "
-                             "slices at x=" << xmid << ", y=" << ymid
-                             << ", z=" << zmid << ".");
-            }
+    PointFinder finder(comm);
+    finder.Setup(mesh);
+    for (const GMTGrid& grid : grids) {
+        // One stream per field, held open across the blocks, which append in
+        // point order: the file is what a single block would have produced.
+        std::vector<std::ofstream> out(fields.size());
+        for (std::size_t f = 0; rank == 0 && f < fields.size(); ++f) {
+            const std::string filename = gmt_dir + "/"
+                + (grid.name.empty() ? "" : grid.name + "/") + fields[f].first + ".xyz";
+            out[f].open(filename);
+            MFEM_VERIFY(out[f].good(), "cannot open '" << filename << "' for writing");
+            out[f] << std::scientific << std::setprecision(8);
         }
 
-        auto setup_slice = [&](const std::string& name, int ax1, int ax2, int ax_fixed,
-                               real_t fixed_val) {
-            GMTGrid grid;
-            grid.name = name;
-            grid.nx = fmt.resolution[0];
-            grid.ny = fmt.resolution[1];
-            grid.npts = grid.nx * grid.ny;
-            grid.x_min = bb_min(ax1); grid.x_max = bb_max(ax1);
-            grid.y_min = bb_min(ax2); grid.y_max = bb_max(ax2);
-
-            grid.grid_x.resize(grid.nx);
-            grid.grid_y.resize(grid.ny);
-            for (int i = 0; i < grid.nx; ++i)
-                grid.grid_x[i] = grid.x_min + i * (grid.x_max - grid.x_min) / (grid.nx - 1);
-            for (int j = 0; j < grid.ny; ++j)
-                grid.grid_y[j] = grid.y_min + j * (grid.y_max - grid.y_min) / (grid.ny - 1);
-
-            grid.interp_points.SetSize(3 * grid.npts);
-            int idx = 0;
-            for (int j = 0; j < grid.ny; ++j)
-                for (int i = 0; i < grid.nx; ++i) {
-                    Vector pt(3); pt = 0.0;
-                    pt(ax1) = grid.grid_x[i];
-                    pt(ax2) = grid.grid_y[j];
-                    pt(ax_fixed) = fixed_val;
-                    grid.interp_points(idx++) = pt(0);
-                    grid.interp_points(idx++) = pt(1);
-                    grid.interp_points(idx++) = pt(2);
+        for (int p0 = 0; p0 < grid.npts; p0 += kGMTBlockPoints) {
+            const int n = std::min(kGMTBlockPoints, grid.npts - p0);
+            const LocatedPoints at = grid.Locate(p0, p0 + n, finder, dim, comm);
+            const std::vector<int>& mine = at.gather.Mine();
+            std::vector<real_t> packed(mine.size()), values;
+            for (std::size_t f = 0; f < fields.size(); ++f) {
+                for (std::size_t k = 0; k < mine.size(); ++k) {
+                    IntegrationPoint ip;
+                    ip.Set(&at.ref_pos[static_cast<std::size_t>(mine[k]) * dim], dim);
+                    packed[k] = fields[f].second->GetValue(at.elem[mine[k]], ip);
                 }
-
-            if (rank == 0) CreateDir(gmt_dir + "/" + name);
-            grid.finder = std::make_unique<PointFinder>(comm);
-            grid.finder->Setup(mesh);
-            grid.finder->FindPoints(grid.interp_points);
-            grids.push_back(std::move(grid));
-        };
-
-        MPI_Barrier(comm);
-
-        for (real_t x : cs.yz) {
-            std::ostringstream n; n << "yz_x" << x;
-            setup_slice(n.str(), 1, 2, 0, x);
-        }
-        for (real_t y : cs.xz) {
-            std::ostringstream n; n << "xz_y" << y;
-            setup_slice(n.str(), 0, 2, 1, y);
-        }
-        for (real_t z : cs.xy) {
-            std::ostringstream n; n << "xy_z" << z;
-            setup_slice(n.str(), 0, 1, 2, z);
-        }
-    }
-
-    if (rank == 0) {
-        for (const auto& grid : grids) {
-            grid.WriteGridInfo(gmt_dir);
-        }
-    }
-
-    for (const auto& grid : grids) {
-        const auto& elem = grid.finder->GetElem();
-        const auto& proc = grid.finder->GetProc();
-        const auto& code = grid.finder->GetCode();
-        const auto& ref_pos = grid.finder->GetReferencePosition();
-
-        for (const auto& [field_name, gf] : fields) {
-            std::vector<real_t> local_values(grid.npts, 0.0);
-            std::vector<int> local_found(grid.npts, 0);
-
-            for (int p = 0; p < grid.npts; ++p) {
-                if (code[p] == 2) continue;
-                if (static_cast<int>(proc[p]) != rank) continue;
-                int e = static_cast<int>(elem[p]);
-                if (e < 0) continue;
-
-                Vector ref_pt(dim);
-                for (int d = 0; d < dim; ++d)
-                    ref_pt(d) = ref_pos(p * dim + d);
-
-                IntegrationPoint ip;
-                ip.Set(ref_pt.GetData(), dim);
-
-                local_values[p] = gf->GetValue(e, ip);
-                local_found[p] = 1;
-            }
-
-            std::vector<real_t> global_values(grid.npts, 0.0);
-            std::vector<int> global_found(grid.npts, 0);
-            MPI_Reduce(local_values.data(), global_values.data(), grid.npts,
-                       HYPRE_MPI_REAL, MPI_SUM, 0, comm);
-            MPI_Reduce(local_found.data(), global_found.data(), grid.npts,
-                       MPI_INT, MPI_SUM, 0, comm);
-
-            if (rank == 0) {
-                std::string filename;
-                if (grid.name.empty()) {
-                    filename = gmt_dir + "/" + field_name + ".xyz";
-                } else {
-                    filename = gmt_dir + "/" + grid.name + "/" + field_name + ".xyz";
+                at.gather.Gather(packed, 1, values);
+                for (int p = 0; rank == 0 && p < n; ++p) {
+                    const int i = (p0 + p) % grid.nx, j = (p0 + p) / grid.nx;
+                    out[f] << grid.grid_x[i] << " " << grid.grid_y[j] << " ";
+                    if (at.found[p]) { out[f] << values[p]; }
+                    else { out[f] << "NaN"; }
+                    out[f] << "\n";
                 }
-
-                std::ofstream ofs(filename);
-                if (!ofs.good()) continue;
-
-                ofs << std::scientific << std::setprecision(8);
-                for (int j = 0; j < grid.ny; ++j)
-                    for (int i = 0; i < grid.nx; ++i) {
-                        int p = j * grid.nx + i;
-                        ofs << grid.grid_x[i] << " " << grid.grid_y[j] << " ";
-                        if (global_found[p] > 0)
-                            ofs << global_values[p];
-                        else
-                            ofs << "NaN";
-                        ofs << "\n";
-                    }
             }
         }
     }
+}
+
+// =============================================================================
+// Write
+// =============================================================================
+
+bool Write(const std::string& output_dir,
+           const std::string& subdir,
+           const FieldList& fields,
+           const OutputFormatConfig& fmt,
+           ParMesh& mesh,
+           MPI_Comm comm) {
+    const OutputFormatInfo* info = FindOutputFormat(fmt.type);
+    if (!info) { return false; }
+    switch (info->format) {
+        case OutputFormat::GLVis:
+            WriteGLVis(output_dir, subdir, fields);
+            return true;
+        case OutputFormat::ParaView:
+            WriteParaView(output_dir, subdir, fields, fmt, &mesh);
+            return true;
+        case OutputFormat::GMT:
+            WriteGMT(output_dir, subdir, fields, fmt, mesh, comm);
+            return true;
+        case OutputFormat::Surface:
+        case OutputFormat::GreatCircle:
+            return false;
+    }
+    return false;
 }
 
 }  // namespace FieldVizWriter

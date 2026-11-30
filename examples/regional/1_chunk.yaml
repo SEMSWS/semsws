@@ -1,0 +1,79 @@
+name: A chunk over Japan, with an absorbing boundary
+#
+# One face of the cubed sphere, rotated onto a centre. The mesh is spherical
+# and so is the sponge: a chunk's lateral faces are planes through the origin
+# and its inner boundary is a sphere, none of which is a face of a bounding
+# box, so `geometry: spherical` is what measures distance to the boundaries the
+# mesh actually has.
+#
+# That is stated rather than detected. A sponge that silently measured the
+# wrong distance would absorb in the wrong place and look like a physics
+# problem.
+#
+#   sphere_mesh --config 1_chunk.mesh.yaml
+#   mpirun -np 4 semsws --config 1_chunk.yaml
+
+simulation:
+  dimension: 3
+  order: 4
+  dt: 0.02
+  steps: 20000
+  cfl_factor: 0.3
+  directory: ./chunk
+  log_interval: 2000
+  summary_file: summary.txt
+
+mesh:
+  type: cubed_sphere
+  file: 1_chunk.mesh
+  max_freq: 0.05
+  ppw: 5.0
+material:
+  type: isotropic_elastic
+  format: radial_1d
+  model: prem
+  ellipticity: false
+
+boundary:
+  absorbing:
+    # `cartesian` measures distance to the faces of an axis-aligned bounding
+    # box, which on a rotated spherical chunk describes none of the
+    # boundaries. `spherical` measures the arc distance to the chunk's own
+    # lateral faces and the radial distance above its floor.
+    geometry: spherical
+    # The free surface is never damped and needs no naming: it is the outer
+    # radius, and only the inner one is ever an absorbing shell.
+    sides: [bottom, front, right, back, left]
+    thickness: 250000.0
+    alpha: 8.0
+  dirichlet: []
+
+sources:
+  list:
+  - type: moment_tensor
+    latitude: 38.3
+    longitude: 142.4
+    depth: 24000.0
+    moment_tensor: {Mrr: 1.73e22, Mtt: -2.81e21, Mpp: -1.45e22,
+                    Mrt: 2.12e22, Mrp: 4.55e22, Mtp: -6.57e21}
+    wavelet: {type: ricker, frequency: 0.05, delay: 25.0, amplitude: 1.0}
+
+# `depth` is depth below the ground, for a station as for the hypocentre
+# above: it is measured from the mesh's own free surface, so an array at zero
+# stands on the surface wherever the surface is. Naming a boundary instead --
+# `relative_to: <a name the mesh carries>` -- measures from that one; the Moho
+# is the case worth it, and only on a mesh built with `moho: crust1`.
+receivers:
+  output:
+    formats: [ascii]
+    frame: zne
+    filename: seismograms
+  type: [VEL]
+  list:
+  - {name: MAJO, latitude: 36.55, longitude: 138.20, depth: 0.0}
+  - {name: TSK,  latitude: 36.21, longitude: 140.11, depth: 0.0}
+  - {name: JIZ,  latitude: 34.90, longitude: 139.00, depth: 0.0}
+  - {name: KMU,  latitude: 43.91, longitude: 144.44, depth: 0.0}
+
+device:
+  type: cpu

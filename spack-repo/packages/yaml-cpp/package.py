@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Standalone yaml-cpp recipe that ships 0.9.0 with a narrowed cstdint patch.
 
 Builtin's yaml-cpp applies the upstream ``#include <cstdint>`` fix

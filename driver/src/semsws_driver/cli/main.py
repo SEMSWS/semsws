@@ -1,4 +1,5 @@
-"""argparse-based CLI: `semsws-driver run|merge|dry-run`."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""argparse-based CLI: `semsws-driver run|merge|dry-run|doctor|affinity-report`."""
 
 from __future__ import annotations
 
@@ -10,14 +11,22 @@ from typing import Optional
 
 from .. import __version__
 from ..core.layout import Layout
-from ..core.run import run as core_run
-from ..io.hdf5_v2 import merge_shot_outputs
+from ..core.manifest import recorded_shots
+from ..core.run import mergeable_shots, run as core_run
+from ..io.observation import merge_shots
+from ..runner import placement
 
 
 def _parse_shot_ids(s: Optional[str]) -> Optional[list[int]]:
     if s is None:
         return None
     return [int(x.strip()) for x in s.split(",") if x.strip()]
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from ..core.doctor import doctor
+    return doctor(Path(args.config), Path(args.workdir), do_probe=args.probe,
+                  do_bench=args.bench)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -47,25 +56,15 @@ def cmd_affinity_report(args: argparse.Namespace) -> int:
     reuse after a shot finishes is OK and not a collision).
     """
     import json
-    import re
     from datetime import datetime, timedelta
 
     workdir = Path(args.workdir).resolve()
     L = Layout.at(workdir)
-    pat = re.compile(
-        r"\[AFF\]\s+host=(?P<host>\S+)\s+rank=(?P<rank>\S+)\s+"
-        r"local=(?P<local>\S+)\s+pid=(?P<pid>\S+)\s+"
-        r"aff=(?P<aff>\S+)\s+psr=(?P<psr>\S+)"
-    )
-    rows: list[dict] = []
+    rows: list[tuple[str, placement.Rank]] = []
     for stderr in sorted(L.shots_dir.glob("shot_*/*.stderr.log")):
         shot_id = stderr.parent.name.split("_", 1)[1]
-        for line in stderr.read_text(errors="replace").splitlines():
-            m = pat.search(line)
-            if m:
-                d = m.groupdict()
-                d["shot"] = shot_id
-                rows.append(d)
+        rows += [(shot_id, r) for r in
+                 placement.parse(stderr.read_text(errors="replace"))]
     if not rows:
         print("no [AFF] lines found; run with --report-affinity",
               file=sys.stderr)
@@ -83,8 +82,24 @@ def cmd_affinity_report(args: argparse.Namespace) -> int:
                     start = datetime.fromisoformat(t0)
                     shot_window[str(s["shot_id"])] = (
                         start, start + timedelta(seconds=float(el)))
-        except (json.JSONDecodeError, ValueError, KeyError):
-            pass
+        except (json.JSONDecodeError, ValueError, KeyError) as e:
+            # Swallowing this left `shot_window` empty, and an empty window is
+            # what makes every shot's CPU set overlap every other one: the
+            # report then names collisions that are only the manifest being
+            # unreadable. Say which file and why, and carry on with the part
+            # of the report that does not need it.
+            print(f"warning: cannot read {L.manifest_path} ({e}); per-shot "
+                  f"time windows are unavailable, so any overlap reported "
+                  f"below is between shots that may not have run at the same "
+                  f"time", file=sys.stderr)
+    else:
+        # Absent is the same defect as unreadable, and was the quieter half of
+        # it: no windows, so every shared CPU counts as a collision and the
+        # command exits 2 having said nothing about why it could not tell slot
+        # reuse from an overlap.
+        print(f"warning: no {L.manifest_path}; per-shot time windows are "
+              f"unavailable, so any overlap reported below is between shots "
+              f"that may not have run at the same time", file=sys.stderr)
 
     # Per-shot time windows + cpu set summary.
     if shot_window:
@@ -100,18 +115,16 @@ def cmd_affinity_report(args: argparse.Namespace) -> int:
 
     # Per-rank table.
     print(f"{'shot':>6}  {'rank':>4}  {'local':>5}  {'host':<20}  "
-          f"{'aff':<16}  {'psr':>4}")
+          f"{'cpus':<16}  {'psr':>4}")
     print("-" * 70)
-    for r in sorted(rows, key=lambda r: (r["shot"], int(r["rank"])
-                                        if r["rank"].isdigit() else -1)):
-        print(f"{r['shot']:>6}  {r['rank']:>4}  {r['local']:>5}  "
-              f"{r['host']:<20}  {r['aff']:<16}  {r['psr']:>4}")
+    for shot, r in sorted(rows, key=lambda row: (row[0], row[1].rank)):
+        print(f"{shot:>6}  {r.rank if r.rank >= 0 else '?':>4}  {r.local:>5}  "
+              f"{r.host:<20}  {','.join(map(str, sorted(r.cpus))):<16}  {r.psr:>4}")
 
     # Per-shot CPU set per host.
-    shot_cpus: dict[tuple[str, str], set[str]] = {}
-    for r in rows:
-        key = (r["host"], r["shot"])
-        shot_cpus.setdefault(key, set()).update(r["aff"].split(","))
+    shot_cpus: dict[tuple[str, str], set[int]] = {}
+    for shot, r in rows:
+        shot_cpus.setdefault((r.host, shot), set()).update(r.cpus)
 
     # Collision = same host, shared cpu, AND time windows overlap.
     def overlap(a: tuple[datetime, datetime],
@@ -137,7 +150,7 @@ def cmd_affinity_report(args: argparse.Namespace) -> int:
 
     if collisions:
         return 2
-    n_shots = len({r["shot"] for r in rows})
+    n_shots = len({shot for shot, _ in rows})
     print(f"\n{len(rows)} rank records across {n_shots} shots; "
           f"no time-overlapping collisions.")
     return 0
@@ -160,15 +173,34 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
 def cmd_merge(args: argparse.Namespace) -> int:
     workdir = Path(args.workdir).resolve()
     L = Layout.at(workdir)
-    seis = sorted(L.shots_dir.glob("shot_*/seismograms.h5"))
-    if not seis:
-        print(f"no seismograms found under {L.shots_dir}", file=sys.stderr)
+    # Through the layout, which is the only thing that knows the name: the
+    # solver writes `seismograms<source_id:04d>.h5`, one per source id, and
+    # this globbed the bare `seismograms.h5` it never writes. So `merge` found
+    # nothing on every real run and said so as if the run had produced nothing.
+    shot_ids = sorted(
+        int(d.name.split("_", 1)[1]) for d in L.shots_dir.glob("shot_*")
+        if d.is_dir()
+    )
+    # How each shot ended is the manifest's to say: a run that died part-way
+    # leaves a truncated HDF5 that looks complete.
+    ended = recorded_shots(L.manifest_path)
+    unrecorded = [s for s in shot_ids if s not in ended]
+    if not args.unrecorded:
+        shot_ids = [s for s in shot_ids if s in ended]
+    ids, files, left_out = mergeable_shots(L, shot_ids, list(ended.values()))
+    if left_out:
+        print(f"left out, failed or without output: shot(s) {left_out}", file=sys.stderr)
+    if unrecorded:
+        print(f"{'merged' if args.unrecorded else 'left out'}, with no record in "
+              f"{L.manifest_path} of how they ended: shot(s) {unrecorded}"
+              + ("" if args.unrecorded else "; --unrecorded merges them"), file=sys.stderr)
+    if not files:
+        print(f"nothing to merge under {L.shots_dir}", file=sys.stderr)
         return 1
     out = Path(args.output) if args.output else L.merged_path
     out.parent.mkdir(parents=True, exist_ok=True)
-    shot_ids = [int(p.parent.name.split("_", 1)[1]) for p in seis]
-    merge_shot_outputs(sources=seis, output=out, output_shot_ids=shot_ids)
-    print(f"merged → {out}")
+    merge_shots(files, out, ids)
+    print(f"merged {len(ids)} shot(s) → {out}")
     return 0
 
 
@@ -187,7 +219,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--config", required=True,
                     help="user YAML template (with `run:` section)")
     pr.add_argument("--inputs", required=True,
-                    help="bundled v2.0 HDF5 (sources + receivers + observed)")
+                    help="observation file, format 4.0 (sources, receivers, observed data)")
     pr.add_argument("--workdir", required=True,
                     help="output directory (will be created)")
     pr.add_argument("--merge", action="store_true",
@@ -213,7 +245,25 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run workdir containing shots/shot_NNNN/seismograms.h5")
     pm.add_argument("-o", "--output", default=None,
                     help="output path (default: <workdir>/results/merged.h5)")
+    pm.add_argument("--unrecorded", action="store_true",
+                    help="also merge shots manifest.json does not say the end of (a "
+                         "run that was killed writes none)")
     pm.set_defaults(func=cmd_merge)
+
+    pdoc = sub.add_parser("doctor",
+                          help="report the allocation, launcher, site environment, "
+                               "slots and launch commands a run would use; --probe "
+                               "checks where ranks land, --bench times a step")
+    pdoc.add_argument("--config", required=True, help="the run's YAML (its `run:` block)")
+    pdoc.add_argument("--workdir", default="./doctor",
+                      help="where rankfiles and bench runs go (default ./doctor)")
+    pdoc.add_argument("--probe", action="store_true",
+                      help="launch every concurrent slot with the affinity wrapper "
+                           "and check each rank's host, CPU and GPU")
+    pdoc.add_argument("--bench", action="store_true",
+                      help="time a built-in model on one slot and on every "
+                           "concurrent slot at once")
+    pdoc.set_defaults(func=cmd_doctor)
 
     pa = sub.add_parser("affinity-report",
                         help="parse [AFF] lines from a workdir and print "

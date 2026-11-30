@@ -1,0 +1,93 @@
+name: Whole Earth on the spheroid, with attenuation
+#
+# The same Earth as 1_prem_spherical.yaml with the two idealisations removed:
+# the mesh is stretched onto the reference ellipsoid, and PREM's Q is switched
+# on. Both are what a run compared against real data wants; both are why that
+# run cannot be compared against mode summation without a correction, which is
+# the reason example 1 does without them.
+#
+# Ellipticity has to agree in three places, and it now only has to be written
+# in one: `mesh.ellipticity` reaches the mesher and the run alike. Get it
+# wrong and a station sits up to 14 km from where it belongs, which is more
+# than a crustal element is thick -- so the run refuses to start against a mesh
+# built the other way.
+#
+#   sphere_mesh --config 2_prem_spheroid.mesh.yaml
+#   mpirun -np 4 semsws --config 2_prem_spheroid.yaml
+
+simulation:
+  dimension: 3
+  order: 4
+  dt: 0.06
+  steps: 60000
+  cfl_factor: 0.3
+  directory: ./prem_spheroid
+  log_interval: 10000
+  summary_file: summary.txt
+
+mesh:
+  type: cubed_sphere
+  file: 2_prem_spheroid.mesh
+  max_freq: 0.004
+  ppw: 5.0
+material:
+  type: coupled
+  fluid:
+    attributes: [2]
+    type: isotropic_acoustic
+    format: by_attribute_mixed
+    file: materials/prem_fluid.yaml
+  solid:
+    attributes: [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    type: isotropic_elastic
+    # One line per band, so which band is what is visible and any one of them
+    # can be replaced without touching the rest. See materials/prem_solid.yaml.
+    format: by_attribute_mixed
+    file: materials/prem_solid.yaml
+    attenuation:
+      # PREM carries Qkappa and Qmu per layer, so nothing has to be supplied
+      # here; what this chooses is how they are fitted. f0 is the centre of the
+      # band the constant-Q fit is made over, and n_units is how many standard
+      # linear solids carry it -- three is the usual compromise between a flat
+      # Q and the memory variables it costs.
+      #
+      # It goes on the side rather than at the top: a coupled run has two
+      # materials and they need not attenuate alike. PREM's outer core is
+      # Qkappa 57823 and Qmu 0, so it is left elastic here.
+      enabled: true
+      f0: 0.004
+      n_units: 3
+
+boundary: {}
+
+sources:
+  list:
+  - type: moment_tensor
+    # 2011 Tohoku, from the Global CMT catalogue. Catalogue moment tensors are
+    # in r/theta/phi and can be pasted in as they are.
+    latitude: 37.52
+    longitude: 143.05
+    depth: 20000.0
+    moment_tensor: {Mrr: 1.73e22, Mtt: -2.81e21, Mpp: -1.45e22,
+                    Mrt: 2.12e22, Mrp: 4.55e22, Mtp: -6.57e21}
+    wavelet: {type: ricker, frequency: 0.002, delay: 600.0, amplitude: 1.0}
+
+receivers:
+  output:
+    formats: [ascii]
+    frame: zne
+    filename: seismograms
+  type: [DISP]
+  list:
+  # Latitudes are geodetic, as a catalogue or a map gives them. Set
+  # `geocentric_latitude: true` on a station to state a geocentric one instead;
+  # on the spheroid the two differ by up to 0.19 degrees, about 21 km.
+  - {name: MAJO, latitude:  36.55, longitude:  138.20, depth: 0.0}
+  - {name: INCN, latitude:  37.48, longitude:  126.62, depth: 0.0}
+  - {name: COLA, latitude:  64.87, longitude: -147.86, depth: 0.0}
+  - {name: KIP,  latitude:  21.42, longitude: -158.01, depth: 0.0}
+  - {name: PAB,  latitude:  39.55, longitude:   -4.35, depth: 0.0}
+  - {name: SUR,  latitude: -32.38, longitude:   20.81, depth: 0.0}
+
+device:
+  type: cpu

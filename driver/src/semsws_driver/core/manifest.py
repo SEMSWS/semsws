@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Run record written to <workdir>/manifest.json (argv, timings, binary,
 driver version, per-shot status).
 """
@@ -7,7 +8,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -21,12 +22,14 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def git_rev_for(path: Path) -> Optional[str]:
-    """Resolve the git rev (short) for the working tree containing path.
+def git_rev_for(path: Path, *, short: bool = True) -> Optional[str]:
+    """Resolve the git rev for the working tree containing path, abbreviated
+    unless `short` is false.
     Returns None if path is not in a git repo or git is unavailable."""
     try:
         proc = subprocess.run(
-            ["git", "-C", str(path.parent), "rev-parse", "--short", "HEAD"],
+            ["git", "-C", str(path.parent), "rev-parse", *(["--short"] if short else []),
+             "HEAD"],
             capture_output=True, text=True, timeout=5, check=False,
         )
         if proc.returncode == 0:
@@ -43,6 +46,18 @@ class ShotEntry:
     elapsed_seconds: float = 0.0
     return_code: int = 0
     launch_argv: list[str] = field(default_factory=list)   # actual mpirun/srun cmd
+
+
+def recorded_shots(path: Path) -> dict[int, ShotEntry]:
+    """The shots of a manifest by id; none where there is no manifest."""
+    if not path.is_file():
+        return {}
+    known = {f.name for f in fields(ShotEntry)}
+    try:
+        return {int(s["shot_id"]): ShotEntry(**{k: v for k, v in s.items() if k in known})
+                for s in json.loads(path.read_text()).get("shots", [])}
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise ValueError(f"cannot read {path}: {e}") from e
 
 
 @dataclass

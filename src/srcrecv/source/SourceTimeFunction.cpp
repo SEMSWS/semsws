@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SourceTimeFunction.cpp
  * @brief Source time function (wavelet) generation
@@ -5,8 +6,10 @@
 
 #include "srcrecv/Source.hpp"
 #include "srcrecv/ObservedResampler.hpp"
+#include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <iostream>
 #include <vector>
@@ -149,20 +152,14 @@ void CumTrapz(const std::vector<double>& x, double dt, std::vector<double>& out)
     }
 }
 
-// Remove the least-squares linear trend (fit over sample index).
-void DetrendLinear(std::vector<double>& y) {
-    const int n = static_cast<int>(y.size());
-    if (n < 2) return;
-    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
-    for (int i = 0; i < n; ++i) {
-        const double xi = static_cast<double>(i);
-        sx += xi; sy += y[i]; sxx += xi * xi; sxy += xi * y[i];
-    }
-    const double denom = static_cast<double>(n) * sxx - sx * sx;
-    if (denom == 0.0) return;
-    const double b = (static_cast<double>(n) * sxy - sx * sy) / denom;
-    const double a = (sy - b * sx) / static_cast<double>(n);
-    for (int i = 0; i < n; ++i) y[i] -= (a + b * static_cast<double>(i));
+// Take the mean off. The integrals below start at zero, so this is the only
+// constant the input may lose without the source starting before t = 0.
+void Demean(std::vector<double>& y) {
+    if (y.empty()) return;
+    double s = 0.0;
+    for (double v : y) s += v;
+    const double m = s / static_cast<double>(y.size());
+    for (double& v : y) v -= m;
 }
 }  // namespace
 
@@ -170,13 +167,24 @@ void SourceTimeFunction::ApplyPhiIntegration() {
     const double dt_d = static_cast<double>(dt_);
     for (int c = 0; c < ncomp_; ++c) {
         // Negate the input, then double-integrate: phi = \int\int (-stf) dt dt.
+        //
+        // The mean comes off the input first: an area left on the wavelet
+        // (a deconvolved one carries some) would grow into a ramp after one
+        // integration and a parabola after two. Nothing comes off the
+        // integrals. Removing a least-squares line from each, as this did,
+        // also bounds that ramp, but a zero-area wavelet's first integral has
+        // a slope of its own -- a Ricker's is odd about its centre -- so the
+        // line was never zero, and taking it out started the phi-source at
+        // -10 % of its peak at t = 0. That step rang the elements around the
+        // source at ~600 Hz for the whole record (phi_integration_test).
         std::vector<double> x(static_cast<size_t>(nt_));
         for (int t = 0; t < nt_; ++t) {
             x[static_cast<size_t>(t)] = -static_cast<double>(stf_(t, c));
         }
+        Demean(x);
         std::vector<double> i1, i2;
-        CumTrapz(x, dt_d, i1);  DetrendLinear(i1);
-        CumTrapz(i1, dt_d, i2); DetrendLinear(i2);
+        CumTrapz(x, dt_d, i1);
+        CumTrapz(i1, dt_d, i2);
         for (int t = 0; t < nt_; ++t) {
             stf_(t, c) = static_cast<real_t>(i2[static_cast<size_t>(t)]);
         }
@@ -219,29 +227,69 @@ SourceTimeFunction SourceTimeFunction::FromExternalFile(
     int nt_file = static_cast<int>(times.size());
     MFEM_VERIFY(nt_file >= 2, "STF file must have at least 2 data points: " << filepath);
 
-    // Check that file has enough samples for simulation
-    MFEM_VERIFY(nt_file >= nt_sim,
-        "STF file has " << nt_file << " samples, but simulation requires "
-        << nt_sim << " steps. File: " << filepath);
-
-    // Compute dt from file and warn if different from simulation dt
-    real_t dt_file = times[1] - times[0];
+    const real_t dt_file = times[1] - times[0];
     MFEM_VERIFY(dt_file > 0, "STF file time must be increasing: " << filepath);
 
-    real_t dt_diff = std::abs(dt_file - dt_sim);
-    if (dt_diff > 1e-10 * dt_sim) {
-        std::cerr << "[WARNING] STF file dt=" << dt_file
-                  << " differs from simulation dt=" << dt_sim
-                  << " (file: " << filepath << ")\n";
-    }
-
-    // Build STF matrix (use file's dt, truncate to nt_sim)
+    // One value per simulation step. A file sampled at another dt is
+    // resampled onto the simulation grid, as an HDF5 bundle's STF is
+    // (FromConfig); taken sample for sample it ran on a stretched time axis,
+    // after a warning on stderr.
     DenseMatrix stf(nt_sim, 1);
-    for (int i = 0; i < nt_sim; i++) {
-        stf(i, 0) = amplitudes[i];
+    if (std::abs(dt_file - dt_sim) <= 1e-10 * dt_sim) {
+        MFEM_VERIFY(nt_file >= nt_sim,
+            "STF file has " << nt_file << " samples, but simulation requires "
+            << nt_sim << " steps. File: " << filepath);
+        for (int i = 0; i < nt_sim; i++) {
+            stf(i, 0) = amplitudes[i];
+        }
+        return SourceTimeFunction(stf, dt_file);
     }
+    MFEM_VERIFY((nt_file - 1) * dt_file >= (nt_sim - 1) * dt_sim * (1 - 1e-10),
+        "STF file spans " << (nt_file - 1) * dt_file << " s, but the simulation "
+        "runs " << (nt_sim - 1) * dt_sim << " s. File: " << filepath);
+    std::vector<real_t> dst(static_cast<size_t>(nt_sim));
+    ObservedResampler::Resample(amplitudes.data(), nt_file, dt_file, /*src_t0=*/real_t{0},
+                                dst.data(), nt_sim, dt_sim, /*dst_t0=*/real_t{0},
+                                ObservedResampler::Method::Lanczos, /*lanczos_a=*/3);
+    for (int i = 0; i < nt_sim; i++) {
+        stf(i, 0) = dst[static_cast<size_t>(i)];
+    }
+    return SourceTimeFunction(stf, dt_sim);
+}
 
-    return SourceTimeFunction(stf, dt_file);
+std::vector<real_t> SourceTimeFunction::OnGrid(const std::vector<real_t>& samples,
+                                               real_t src_dt, real_t src_t0,
+                                               int nt, real_t dt, real_t t0) {
+    const int n_src = static_cast<int>(samples.size());
+    std::vector<real_t> dst(static_cast<size_t>(nt), real_t{0});
+    const bool same_dt = std::abs(static_cast<double>(src_dt) - static_cast<double>(dt))
+                         <= 1e-12 * static_cast<double>(dt);
+    const double steps = (static_cast<double>(src_t0) - static_cast<double>(t0))
+                         / static_cast<double>(dt);
+    const long shift = std::lround(steps);
+    // The starts and dt reach here as real_t: in single precision @t0 = 40 dt
+    // comes out 40.000003 steps, which is the rounding of the stored values and
+    // not an offset, so the tolerance is the larger of 1e-6 and that rounding.
+    const double rounding = 8.0 * std::numeric_limits<real_t>::epsilon()
+                          * (std::abs(steps) + 1.0);
+    const bool whole = same_dt && std::abs(steps - static_cast<double>(shift))
+                                  <= std::max(1e-6, rounding);
+    if (whole && shift == 0 && n_src == nt) {
+        std::copy(samples.begin(), samples.end(), dst.begin());
+    } else if (whole && shift != 0) {
+        // Sample k is at step k + shift.
+        for (int i = 0; i < nt; ++i) {
+            const long k = static_cast<long>(i) - shift;
+            if (k >= 0 && k < n_src) {
+                dst[static_cast<size_t>(i)] = samples[static_cast<size_t>(k)];
+            }
+        }
+    } else {
+        ObservedResampler::Resample(samples.data(), n_src, src_dt, src_t0,
+                                    dst.data(), nt, dt, t0,
+                                    ObservedResampler::Method::Lanczos, /*lanczos_a=*/3);
+    }
+    return dst;
 }
 
 SourceTimeFunction SourceTimeFunction::FromConfig(
@@ -250,38 +298,27 @@ SourceTimeFunction SourceTimeFunction::FromConfig(
 
     // Pre-loaded STF samples (HDF5 input bundle) take precedence over
     // analytic / external-file synthesis. The HDF5 reader stores the STF at
-    // the bundle's own sampling (config.stf_dt); the simulation injects one
-    // value per step, so resample it onto the simulation grid (nt, dt).
+    // the bundle's own sampling (config.stf_dt) from the bundle's own start
+    // (config.stf_t0); the simulation injects one value per step, at absolute
+    // time (WaveOperatorBase takes the step from t / dt, as an analytic
+    // wavelet is evaluated), so sample i is the value at i dt and the samples
+    // are put on that grid.
     //
     // The STF is a physical waveform, so the resample must preserve physical
     // time: src_dt is the bundle's true dt, NOT a value back-derived from the
-    // sample counts. The old dt*nt/n_src formula silently assumed the bundle
-    // and the simulation span the same duration; when they differ (e.g. a 22 s
-    // observation bundle vs a 17 s simulation) it rescales the time axis and
-    // shifts the whole spectrum (a 3-6 Hz STF emerges near 4-8 Hz). Only fall
-    // back to that formula when stf_dt is unknown (0), for backward compat.
+    // sample counts (dt*nt/n_src assumes the bundle and the run span the same
+    // duration); that formula is used only when stf_dt is unknown (0). The
+    // start is the bundle's @t0 for the same reason.
     if (!config.stf_samples.empty()) {
         const int n_src = static_cast<int>(config.stf_samples.size());
         const real_t src_dt = (config.stf_dt > real_t{0})
             ? config.stf_dt
             : dt * static_cast<real_t>(nt) / static_cast<real_t>(n_src);
-        const bool same_grid = (n_src == nt) &&
-            (std::abs(static_cast<double>(src_dt) - static_cast<double>(dt))
-                 <= 1e-12 * static_cast<double>(dt));
+        const std::vector<real_t> on = OnGrid(config.stf_samples, src_dt,
+                                              config.stf_t0, nt, dt, real_t{0});
         DenseMatrix dm(nt, 1);
-        if (same_grid) {
-            for (int i = 0; i < nt; ++i) {
-                dm(i, 0) = config.stf_samples[i];
-            }
-        } else {
-            std::vector<real_t> dst(static_cast<size_t>(nt));
-            ObservedResampler::Resample(
-                config.stf_samples.data(), n_src, src_dt, /*src_t0=*/real_t{0},
-                dst.data(), nt, dt, /*dst_t0=*/real_t{0},
-                ObservedResampler::Method::Lanczos, /*lanczos_a=*/3);
-            for (int i = 0; i < nt; ++i) {
-                dm(i, 0) = dst[static_cast<size_t>(i)];
-            }
+        for (int i = 0; i < nt; ++i) {
+            dm(i, 0) = on[static_cast<size_t>(i)];
         }
         return SourceTimeFunction(dm, dt);
     }
@@ -297,9 +334,8 @@ SourceTimeFunction SourceTimeFunction::FromConfig(
             "wavelet.type='external' requires 'file' parameter");
         return SourceTimeFunction::FromExternalFile(config.external_file, dt, nt);
     }
-    // Default to Ricker
-    return SourceTimeFunction::Ricker(
-        config.frequency, config.delay, dt, nt, config.amplitude);
+    MFEM_ABORT("wavelet.type '" << config.type << "' is none of ricker, gaussian, external");
+    return SourceTimeFunction();
 }
 
 }  // namespace SEM

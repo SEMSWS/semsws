@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file refine_mesh.cpp
  * @brief MPI-parallel mesh refinement tool using YAML config and FromConfig() material pipeline
@@ -11,14 +12,25 @@
  *   mpirun -np N ./refine_mesh --config config.yaml [options]
  */
 
+#include <set>
 #include <mfem.hpp>
+#include "util/Directories.hpp"
+#include "util/MeshPartWriter.hpp"
+#include "util/ElementMetrics.hpp"
+#include "integ/core/SEMGeometry.hpp"
+#include "material/MaterialFactory.hpp"
 #include "config/YamlConfig.hpp"
+#include "geo/MeshProvenance.hpp"
 #include "config/ConfigLoaders.hpp"
 #include "config/ConfigTypes.hpp"
 #include "common/Types.hpp"
 #include "material/isotropic_elastic/IsotropicElasticMaterial.hpp"
 #include "material/isotropic_acoustic/IsotropicAcousticMaterial.hpp"
 #include "material/MaterialBase.hpp"
+#include "coupling/CoupledSimulationFacade.hpp"
+#include "simulation/MeshReport.hpp"
+#include "ToolArgs.hpp"
+#include "ToolMain.hpp"
 
 #include <fstream>
 #include <functional>
@@ -31,110 +43,36 @@
 using namespace mfem;
 using namespace SEM;
 
-// =============================================================================
-// Helpers (ComputeElementMinGLLDistance copied from SimulationFacade.cpp)
-// =============================================================================
-
-template<int Dim>
-real_t ComputeElementMinGLLDistance(ParMesh& mesh, int e, int order) {
-    const int ngll = order + 1;
-    ElementTransformation* T = mesh.GetElementTransformation(e);
-    static IntegrationRules gll_rules(0, Quadrature1D::GaussLobatto);
-    const IntegrationRule& ir = gll_rules.Get(
-        mesh.GetElementGeometry(e), 2 * order - 1);
-    DenseMatrix pts(Dim, ir.GetNPoints());
-    T->Transform(ir, pts);
-
-    real_t min_dist_sq = std::numeric_limits<real_t>::max();
-
-    if constexpr (Dim == 2) {
-        for (int j = 0; j < ngll; j++) {
-            for (int i = 0; i < ngll; i++) {
-                int idx = i + j * ngll;
-                if (i < ngll - 1) {
-                    int idx_x = (i + 1) + j * ngll;
-                    real_t dist_sq = 0.0;
-                    for (int d = 0; d < Dim; d++) {
-                        real_t diff = pts(d, idx_x) - pts(d, idx);
-                        dist_sq += diff * diff;
-                    }
-                    min_dist_sq = std::min(min_dist_sq, dist_sq);
-                }
-                if (j < ngll - 1) {
-                    int idx_y = i + (j + 1) * ngll;
-                    real_t dist_sq = 0.0;
-                    for (int d = 0; d < Dim; d++) {
-                        real_t diff = pts(d, idx_y) - pts(d, idx);
-                        dist_sq += diff * diff;
-                    }
-                    min_dist_sq = std::min(min_dist_sq, dist_sq);
-                }
-            }
-        }
-    } else {
-        for (int k = 0; k < ngll; k++) {
-            for (int j = 0; j < ngll; j++) {
-                for (int i = 0; i < ngll; i++) {
-                    int idx = i + j * ngll + k * ngll * ngll;
-                    if (i < ngll - 1) {
-                        int idx_x = (i + 1) + j * ngll + k * ngll * ngll;
-                        real_t dist_sq = 0.0;
-                        for (int d = 0; d < Dim; d++) {
-                            real_t diff = pts(d, idx_x) - pts(d, idx);
-                            dist_sq += diff * diff;
-                        }
-                        min_dist_sq = std::min(min_dist_sq, dist_sq);
-                    }
-                    if (j < ngll - 1) {
-                        int idx_y = i + (j + 1) * ngll + k * ngll * ngll;
-                        real_t dist_sq = 0.0;
-                        for (int d = 0; d < Dim; d++) {
-                            real_t diff = pts(d, idx_y) - pts(d, idx);
-                            dist_sq += diff * diff;
-                        }
-                        min_dist_sq = std::min(min_dist_sq, dist_sq);
-                    }
-                    if (k < ngll - 1) {
-                        int idx_z = i + j * ngll + (k + 1) * ngll * ngll;
-                        real_t dist_sq = 0.0;
-                        for (int d = 0; d < Dim; d++) {
-                            real_t diff = pts(d, idx_z) - pts(d, idx);
-                            dist_sq += diff * diff;
-                        }
-                        min_dist_sq = std::min(min_dist_sq, dist_sq);
-                    }
-                }
-            }
-        }
-    }
-    return std::sqrt(min_dist_sq);
-}
-
-bool CreateDirectory(const std::string& path) {
-    return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
-}
-
-void PrintUsage(const char* prog) {
-    std::cout << "Usage: mpirun -np N " << prog << " --config config.yaml --output-dir <dir> [options]\n\n"
-              << "Required:\n"
-              << "  --config <file>        YAML config file (mesh, material, order, mesh.max_freq, mesh.ppw)\n"
-              << "  --output-dir <dir>     Output directory for partitioned files (mesh.mesh.NNNNNN)\n"
-              << "                         Required for parallel runs (np > 1)\n\n"
-              << "Optional:\n"
-              << "  -n <max_ref>           Override max refinement levels\n"
-              << "  --save-as-one <file>   Also save combined single mesh for visualization\n"
-              << "  -h, --help             Show this help\n\n"
-              << "Refinement criteria:\n"
-              << "  h_required = v_min * ngll / (max_freq * ppw)   [ngll = order+1]\n"
-              << "  n_refinements = ceil(log2(h_current / h_required))\n\n"
-              << "Examples:\n"
-              << "  # Serial (single process)\n"
-              << "  " << prog << " --config config.yaml --output-dir MESH/\n\n"
-              << "  # Parallel\n"
-              << "  mpirun -np 8 " << prog << " --config config.yaml --output-dir MESH/\n\n"
-              << "  # With visualization mesh\n"
-              << "  mpirun -np 8 " << prog << " --config config.yaml --output-dir MESH/ --save-as-one refined.mesh\n";
-}
+const char* const kUsage =
+    "Usage: mpirun -np N refine_mesh --config config.yaml --output-dir <dir> [options]\n"
+    "\n"
+    "Required:\n"
+    "  --config <file>        YAML config file (mesh, material, order, mesh.max_freq, mesh.ppw)\n"
+    "  --output-dir <dir>     Output directory for partitioned files (mesh.mesh.NNNNNN),\n"
+    "                         one per rank. Required for parallel runs (np > 1)\n"
+    "\n"
+    "Optional:\n"
+    "  --max-refinements <n>  At most n refinement levels, however many the criterion\n"
+    "                         below asks for (default: no cap)\n"
+    "  --save-as-one <file>   Also write the refined mesh as one serial mesh file\n"
+    "  -h, --help             Show this help\n"
+    "\n"
+    "A serial run without --output-dir or --save-as-one writes the refined mesh\n"
+    "as one file, refined.mesh, in the current directory.\n"
+    "\n"
+    "Refinement criteria:\n"
+    "  h_required = v_min * ngll / (max_freq * ppw)   [ngll = order+1]\n"
+    "  n_refinements = ceil(log2(h_current / h_required))\n"
+    "\n"
+    "Examples:\n"
+    "  # Serial (single process)\n"
+    "  refine_mesh --config config.yaml --output-dir MESH/\n"
+    "\n"
+    "  # Parallel\n"
+    "  mpirun -np 8 refine_mesh --config config.yaml --output-dir MESH/\n"
+    "\n"
+    "  # With visualization mesh\n"
+    "  mpirun -np 8 refine_mesh --config config.yaml --output-dir MESH/ --save-as-one refined.mesh\n";
 
 // =============================================================================
 // Build material and compute refinement levels
@@ -145,50 +83,21 @@ std::unique_ptr<MaterialBase> BuildMaterial(
     const YamlConfig& config, ParMesh& mesh, int order) {
 
     // Create FESpace (scalar, for material interpolation)
-    H1_FECollection fec(order, Dim);
+    H1_FECollection fec(order, Dim, BasisType::GaussLobatto);
     ParFiniteElementSpace fes(&mesh, &fec);
-
-    // Create GLL integration rule
-    IntegrationRules gll_rules(0, Quadrature1D::GaussLobatto);
-    const int exact = 2 * order - 1;
-    IntegrationRule ir_1d = gll_rules.Get(Geometry::SEGMENT, exact);
-    IntegrationRule ir;
-    if constexpr (Dim == 2) {
-        ir = IntegrationRule(ir_1d, ir_1d);
-    } else {
-        ir = IntegrationRule(ir_1d, ir_1d, ir_1d);
-    }
 
     // Load material config
     MaterialConfig mat_config = LoadMaterialConfig(config);
-    MaterialType mat_type = StringToMaterialType(mat_config.material_type);
 
-    // Build material via FromConfig()
-    if constexpr (Dim == 2) {
-        if (mat_type == MaterialType::IsotropicElastic) {
-            auto mat = IsotropicElasticMaterial::FromConfig(mat_config, fes, ir);
-            return mat;
-        } else {
-            auto mat = IsotropicAcousticMaterial::FromConfig(mat_config, fes, ir);
-            return mat;
-        }
-    } else {
-        if (mat_type == MaterialType::IsotropicElastic) {
-            auto mat = IsotropicElasticMaterial3D::FromConfig(mat_config, fes, ir);
-            return mat;
-        } else {
-            auto mat = IsotropicAcousticMaterial3D::FromConfig(mat_config, fes, ir);
-            return mat;
-        }
-    }
+    // Through the factory, as the solver builds it: every material type,
+    // the anisotropic one included, which the hand-written switch here sent
+    // to the acoustic builder.
+    return material::CreateMaterial(mat_config, fes, GllTensorRule(Dim, order), Dim);
 }
 
-/// Per-element velocity callback. Lets `ComputeRefinementLevels` and
-/// `PrintPostRefinementStats` source velocities from either a single
-/// `MaterialBase` (pure-physics path) or from a small attribute→velocity
-/// dispatcher (coupled path, where the parent mesh mixes acoustic and
-/// elastic elements).
-using ElementVelocity = std::function<real_t(int /*elem*/)>;
+// Velocities per element (SEM::ElementVelocity), so `ComputeRefinementLevels`
+// and the report read them either from a single `MaterialBase` or, on a
+// coupled parent mesh, from each side's material laid onto its elements.
 
 template<int Dim>
 int ComputeRefinementLevels(ParMesh& mesh, const ElementVelocity& v_min_fn,
@@ -198,12 +107,10 @@ int ComputeRefinementLevels(ParMesh& mesh, const ElementVelocity& v_min_fn,
     int local_n_ref = 0;
 
     for (int e = 0; e < ne; e++) {
-        real_t h = mesh.GetElementSize(e, 2);  // h_max
-        real_t v_min = v_min_fn(e);
-        int ngll = order + 1;
-        real_t h_req = v_min * ngll / (max_freq * ppw);
-        if (h > h_req) {
-            int n_ref = static_cast<int>(std::ceil(std::log2(h / h_req)));
+        // Each halving doubles the points per wavelength.
+        const real_t have = ElementPpw(mesh, e, order, v_min_fn(e), max_freq);
+        if (have < ppw) {
+            int n_ref = static_cast<int>(std::ceil(std::log2(ppw / have)));
             local_n_ref = std::max(local_n_ref, n_ref);
         }
     }
@@ -213,64 +120,11 @@ int ComputeRefinementLevels(ParMesh& mesh, const ElementVelocity& v_min_fn,
     return global_n_ref;
 }
 
-template<int Dim>
-void PrintPostRefinementStats(ParMesh& mesh,
-                               const ElementVelocity& v_min_fn,
-                               const ElementVelocity& v_max_fn,
-                               int order, real_t max_freq, real_t ppw,
-                               real_t cfl_factor, MPI_Comm comm) {
-    int rank;
-    MPI_Comm_rank(comm, &rank);
-
-    int ne = mesh.GetNE();
-    int ngll = order + 1;
-
-    real_t local_h_min = std::numeric_limits<real_t>::max();
-    real_t local_h_max = 0.0;
-    real_t local_dt_min = std::numeric_limits<real_t>::max();
-    real_t local_ppw_min = std::numeric_limits<real_t>::max();
-
-    for (int e = 0; e < ne; e++) {
-        real_t h = mesh.GetElementSize(e, 2);
-        local_h_min = std::min(local_h_min, mesh.GetElementSize(e, 1));
-        local_h_max = std::max(local_h_max, h);
-
-        real_t gll_dist = ComputeElementMinGLLDistance<Dim>(mesh, e, order);
-        real_t v_max = v_max_fn(e);
-        real_t v_min = v_min_fn(e);
-
-        real_t dt_elem = cfl_factor * gll_dist / v_max;
-        local_dt_min = std::min(local_dt_min, dt_elem);
-
-        real_t ppw_elem = ngll * v_min / (max_freq * h);
-        local_ppw_min = std::min(local_ppw_min, ppw_elem);
-    }
-
-    real_t global_h_min, global_h_max, global_dt_min, global_ppw_min;
-    MPI_Allreduce(&local_h_min, &global_h_min, 1, MFEM_MPI_REAL_T, MPI_MIN, comm);
-    MPI_Allreduce(&local_h_max, &global_h_max, 1, MFEM_MPI_REAL_T, MPI_MAX, comm);
-    MPI_Allreduce(&local_dt_min, &global_dt_min, 1, MFEM_MPI_REAL_T, MPI_MIN, comm);
-    MPI_Allreduce(&local_ppw_min, &global_ppw_min, 1, MFEM_MPI_REAL_T, MPI_MIN, comm);
-
-    // Global element count
-    long long local_ne = ne;
-    long long global_ne = 0;
-    MPI_Allreduce(&local_ne, &global_ne, 1, MPI_LONG_LONG, MPI_SUM, comm);
-
-    if (rank == 0) {
-        std::cout << "\nRefined mesh:\n";
-        std::cout << "  Elements (global): " << global_ne << "\n";
-        std::cout << "  h range:           [" << global_h_min << ", " << global_h_max << "]\n";
-        std::cout << "  PPW (worst):       " << global_ppw_min << " (target: " << ppw << ")\n";
-        std::cout << "  CFL dt_max:        " << global_dt_min << " s (CFL=" << cfl_factor << ")\n";
-    }
-}
-
 // =============================================================================
 // Main
 // =============================================================================
 
-int main(int argc, char* argv[]) {
+static int Main(int argc, char* argv[]) {
     Mpi::Init(argc, argv);
     int rank = Mpi::WorldRank();
     int nprocs = Mpi::WorldSize();
@@ -279,49 +133,27 @@ int main(int argc, char* argv[]) {
     std::string config_file;
     std::string output_dir;
     std::string save_as_one_file;
-    int max_ref_override = -1;
+    int max_refinements = 0;
 
-    for (int i = 1; i < argc; i++) {
-        std::string arg = argv[i];
-        if ((arg == "--config") && i + 1 < argc) {
-            config_file = argv[++i];
-        } else if ((arg == "--output-dir") && i + 1 < argc) {
-            output_dir = argv[++i];
-        } else if ((arg == "--save-as-one") && i + 1 < argc) {
-            save_as_one_file = argv[++i];
-        } else if ((arg == "-n") && i + 1 < argc) {
-            max_ref_override = std::atoi(argv[++i]);
-        } else if (arg == "-h" || arg == "--help") {
-            if (rank == 0) PrintUsage(argv[0]);
-            Mpi::Finalize();
-            return 0;
-        } else {
-            if (rank == 0) {
-                std::cerr << "Unknown option: " << arg << std::endl;
-                PrintUsage(argv[0]);
-            }
-            Mpi::Finalize();
-            return 1;
-        }
+    ToolArgs args("refine_mesh", argc, argv);
+    args.Usage(kUsage);
+    args.Add({"--config"}, config_file);
+    args.Add({"--output-dir"}, output_dir);
+    args.Add({"--save-as-one"}, save_as_one_file);
+    args.Add({"--max-refinements"}, max_refinements);
+    if (!args.Parse()) { return args.ExitCode(); }
+    if (max_refinements < 0) {
+        return args.Fail("--max-refinements must be 0 or more (got " +
+                         std::to_string(max_refinements) + ")");
     }
 
     if (config_file.empty()) {
-        if (rank == 0) {
-            std::cerr << "Error: --config is required.\n\n";
-            PrintUsage(argv[0]);
-        }
-        Mpi::Finalize();
-        return 1;
+        return args.Fail("--config is required");
     }
 
     // Parallel run requires --output-dir
     if (nprocs > 1 && output_dir.empty()) {
-        if (rank == 0) {
-            std::cerr << "Error: --output-dir is required for parallel runs (np > 1).\n\n";
-            PrintUsage(argv[0]);
-        }
-        Mpi::Finalize();
-        return 1;
+        return args.Fail("--output-dir is required for parallel runs (np > 1)");
     }
 
     // Default: save as single mesh if no output dir specified (serial only)
@@ -355,8 +187,33 @@ int main(int argc, char* argv[]) {
 
     // --- Load mesh ---
     if (rank == 0) std::cout << "\nLoading mesh..." << std::endl;
-    std::unique_ptr<ParMesh> pmesh(LoadParMesh(config, MPI_COMM_WORLD));
-    pmesh->SetCurvature(order, true, dim, Ordering::byNODES);
+    // The mesh's own geometry order is kept, as the solver keeps it
+    // (SimulationFacade::SetupMeshFromConfig): a curved mesh is refined with
+    // its own nodes and a straight one stays straight. Re-projecting onto the
+    // simulation order added no shape and wrote order-N discontinuous nodes.
+    // A coupled mesh is the coupled run's own parent mesh, so its sides are
+    // built exactly as a run builds them.
+    const bool is_coupled = (config.GetMaterialType() == "coupled");
+    std::unique_ptr<CoupledSimulationFacade<2>> coupled2;
+    std::unique_ptr<CoupledSimulationFacade<3>> coupled3;
+    std::unique_ptr<ParMesh> owned;
+    ParMesh* pmesh = nullptr;
+    if (is_coupled) {
+        if (dim == 2) {
+            coupled2 = std::make_unique<CoupledSimulationFacade<2>>(MPI_COMM_WORLD);
+            coupled2->LoadConfig(std::make_unique<YamlConfig>(config_file));
+            coupled2->SetupMaterials();
+            pmesh = &coupled2->ParentMesh();
+        } else {
+            coupled3 = std::make_unique<CoupledSimulationFacade<3>>(MPI_COMM_WORLD);
+            coupled3->LoadConfig(std::make_unique<YamlConfig>(config_file));
+            coupled3->SetupMaterials();
+            pmesh = &coupled3->ParentMesh();
+        }
+    } else {
+        owned.reset(LoadParMesh(config, MPI_COMM_WORLD));
+        pmesh = owned.get();
+    }
 
     long long local_ne = pmesh->GetNE();
     long long global_ne = 0;
@@ -365,64 +222,50 @@ int main(int argc, char* argv[]) {
         std::cout << "  Elements (global): " << global_ne << "\n";
     }
 
-    // --- Velocity providers (single-material vs coupled) -------------
-    // Both paths end up supplying per-element `v_min(e)` / `v_max(e)`
-    // callbacks to the refinement-level computation and the post-
-    // refinement stats printer. For coupled configs we skip the full
-    // `MaterialBase` path entirely — coupled's MaterialConfig isn't a
-    // valid scalar material, so calling `BuildMaterial` on it would
-    // fall through to `IsotropicAcousticMaterial::FromConfig` and
-    // crash. Instead we dispatch by element attribute against the two
-    // sub-configs.
-    const bool is_coupled = (config.GetMaterialType() == "coupled");
-
-    // single-material state — only populated on the non-coupled path.
+    // --- Velocities, per element of the mesh being refined -------------
+    // Single material: from the material built on this mesh, and rebuilt on
+    // the refined one. Coupled: from each side's material on its submesh,
+    // laid onto the parent's elements through the submesh's parent map, and
+    // carried to the refined elements through the refinement's embeddings.
     std::unique_ptr<MaterialBase> material;
-    // coupled state — only populated on the coupled path. Stored in
-    // `main` scope so the `v_*` closures stay valid across
-    // `UniformRefinement`.
-    CoupledMaterialConfig cc_cfg;
-    real_t cc_vp_f = 0.0, cc_vp_s = 0.0, cc_vs_s = 0.0;
-    int    cc_fluid_attr = -1;
+    std::vector<real_t> v_min_of, v_max_of;   // coupled: per parent element
 
     ElementVelocity v_min_fn, v_max_fn;
     real_t v_min_global = 0.0, v_max_global = 0.0;
 
     if (is_coupled) {
-        if (rank == 0) {
-            std::cout << "\nLoading coupled material config..." << std::endl;
+        v_min_of.assign(pmesh->GetNE(), 0.0);
+        v_max_of.assign(pmesh->GetNE(), 0.0);
+        auto lay = [&](const MaterialBase& m, ParMesh& sub) {
+            const Array<int>& map = dynamic_cast<ParSubMesh&>(sub).GetParentElementIDMap();
+            for (int e = 0; e < map.Size(); e++) {
+                v_min_of[map[e]] = m.GetElementMinVelocity(e);
+                v_max_of[map[e]] = m.GetElementMaxVelocity(e);
+            }
+        };
+        if (dim == 2) {
+            lay(coupled2->FluidMaterial(), coupled2->FluidComponents().Mesh());
+            lay(coupled2->SolidMaterial(), coupled2->SolidComponents().Mesh());
+        } else {
+            lay(coupled3->FluidMaterial(), coupled3->FluidComponents().Mesh());
+            lay(coupled3->SolidMaterial(), coupled3->SolidComponents().Mesh());
         }
-        cc_cfg = LoadCoupledMaterialConfig(config);
-        // Fluid side is acoustic → vp only. Solid side is elastic →
-        // vp (CFL/dt) and vs (wavelength/PPW).
-        cc_vp_f = cc_cfg.fluid.params.at("vp");
-        cc_vp_s = cc_cfg.solid.params.at("vp");
-        cc_vs_s = cc_cfg.solid.params.at("vs");
-        cc_fluid_attr = cc_cfg.fluid_attribute;
-
-        v_min_global = std::min(cc_vp_f, cc_vs_s);
-        v_max_global = std::max(cc_vp_f, cc_vp_s);
-
-        // Capture `pmesh` by raw pointer — it outlives the closure
-        // (the `unique_ptr` itself stays in main's scope).
-        ParMesh* pm = pmesh.get();
-        const int fa = cc_fluid_attr;
-        const real_t vpf = cc_vp_f, vps = cc_vp_s, vss = cc_vs_s;
-        v_min_fn = [pm, fa, vpf, vss](int e) -> real_t {
-            return (pm->GetAttribute(e) == fa) ? vpf : vss;
-        };
-        v_max_fn = [pm, fa, vpf, vps](int e) -> real_t {
-            return (pm->GetAttribute(e) == fa) ? vpf : vps;
-        };
-
+        real_t v_min_local = std::numeric_limits<real_t>::max(), v_max_local = 0.0;
+        for (int e = 0; e < pmesh->GetNE(); e++) {
+            v_min_local = std::min(v_min_local, v_min_of[e]);
+            v_max_local = std::max(v_max_local, v_max_of[e]);
+        }
+        MPI_Allreduce(&v_min_local, &v_min_global, 1, MFEM_MPI_REAL_T, MPI_MIN,
+                      MPI_COMM_WORLD);
+        MPI_Allreduce(&v_max_local, &v_max_global, 1, MFEM_MPI_REAL_T, MPI_MAX,
+                      MPI_COMM_WORLD);
         if (rank == 0) {
-            std::cout << "  fluid_attr=" << cc_fluid_attr
-                      << " vp=" << cc_vp_f << "\n";
-            std::cout << "  solid_attr=" << cc_cfg.solid_attribute
-                      << " vp=" << cc_vp_s << " vs=" << cc_vs_s << "\n";
+            std::cout << "  Type: coupled\n";
             std::cout << "  V_min (global): " << v_min_global << "\n";
             std::cout << "  V_max (global): " << v_max_global << "\n";
         }
+        v_min_fn = [&v_min_of](int e) -> real_t { return v_min_of[e]; };
+        v_max_fn = [&v_max_of](int e) -> real_t { return v_max_of[e]; };
     } else {
         if (rank == 0) std::cout << "\nLoading material..." << std::endl;
         if (dim == 2) {
@@ -460,13 +303,14 @@ int main(int argc, char* argv[]) {
                                             max_freq, ppw, MPI_COMM_WORLD);
     }
 
-    if (max_ref_override >= 0) {
-        n_ref = max_ref_override;
-    }
-
     if (rank == 0) {
-        std::cout << "\nRefinement levels needed: " << n_ref << "\n";
+        std::cout << "\nRefinement levels needed: " << n_ref;
     }
+    if (args.Given("--max-refinements") && n_ref > max_refinements) {
+        n_ref = max_refinements;
+        if (rank == 0) { std::cout << " (capped at " << n_ref << " by --max-refinements)"; }
+    }
+    if (rank == 0) { std::cout << "\n"; }
 
     if (n_ref == 0) {
         if (rank == 0) {
@@ -475,11 +319,10 @@ int main(int argc, char* argv[]) {
     }
 
     // --- Apply parallel uniform refinement ---
-    // The single-material path holds a MaterialBase whose FESpace is
-    // bound to the pre-refinement mesh; it must be released and
-    // rebuilt around UniformRefinement. The coupled path uses plain
-    // per-attribute velocity constants (no FESpace involved), so the
-    // closures remain valid across refinement without touching them.
+    // The single-material path holds a MaterialBase whose FESpace is bound to
+    // the pre-refinement mesh; it is released here and rebuilt on the refined
+    // one. The coupled path carries its per-element velocities to each new
+    // element from the one it was cut from.
     if (!is_coupled) {
         material.reset();
         v_min_fn = nullptr;
@@ -488,6 +331,17 @@ int main(int argc, char* argv[]) {
 
     for (int r = 0; r < n_ref; r++) {
         pmesh->UniformRefinement();
+        if (is_coupled) {
+            const CoarseFineTransformations& tr = pmesh->GetRefinementTransforms();
+            std::vector<real_t> v_min_fine(pmesh->GetNE()), v_max_fine(pmesh->GetNE());
+            for (int e = 0; e < pmesh->GetNE(); e++) {
+                const int parent = tr.embeddings[e].parent;
+                v_min_fine[e] = v_min_of[parent];
+                v_max_fine[e] = v_max_of[parent];
+            }
+            v_min_of.swap(v_min_fine);
+            v_max_of.swap(v_max_fine);
+        }
         local_ne = pmesh->GetNE();
         MPI_Allreduce(&local_ne, &global_ne, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         if (rank == 0) {
@@ -496,10 +350,6 @@ int main(int argc, char* argv[]) {
     }
 
     // --- Rebuild material on refined mesh for statistics ---
-    if (n_ref > 0) {
-        pmesh->SetCurvature(order, true, dim, Ordering::byNODES);
-    }
-
     if (!is_coupled) {
         if (dim == 2) {
             material = BuildMaterial<2>(config, *pmesh, order);
@@ -511,36 +361,54 @@ int main(int argc, char* argv[]) {
         v_max_fn = [m](int e) -> real_t { return m->GetElementMaxVelocity(e); };
     }
 
-    // --- Post-refinement statistics ---
+    // --- The refined mesh, measured as semsws --check measures a run's ---
+    MeshReportOptions report;
+    report.cfl_factor = cfl_factor;
+    report.max_freq = max_freq;
+    report.ppw = ppw;
     if (dim == 2) {
-        PrintPostRefinementStats<2>(*pmesh, v_min_fn, v_max_fn, order,
-                                     max_freq, ppw, cfl_factor,
-                                     MPI_COMM_WORLD);
+        ReportMesh<2>(*pmesh, order, v_min_fn, v_max_fn, report, MPI_COMM_WORLD,
+                      "refined mesh");
     } else {
-        PrintPostRefinementStats<3>(*pmesh, v_min_fn, v_max_fn, order,
-                                     max_freq, ppw, cfl_factor,
-                                     MPI_COMM_WORLD);
+        ReportMesh<3>(*pmesh, order, v_min_fn, v_max_fn, report, MPI_COMM_WORLD,
+                      "refined mesh");
     }
 
     // --- Output ---
-    // SaveAsOne: rank 0 writes single combined mesh
+    // Refining changes the counts the plan describes, so the resolution half
+    // of it is not carried; how the mesh was built is unchanged by refinement
+    // and is. Rank 0 owns the file either way.
+    // Beside the mesh's file, or in its partition directory, where
+    // partition_mesh puts it; an internal mesh has none, and a plan left
+    // beside the target by an earlier mesh is removed.
+    const std::string source_mesh = config.MeshRecordPath();
+    auto CarryRecord = [&](const std::string& target) {
+        if (rank != 0) { return; }
+        if (SEM::CarryMeshProvenance(source_mesh, target,
+                                     "Refined from the mesh named in " +
+                                         std::string(config_file))) {
+            std::cout << "Carried the build record to: "
+                      << SEM::PlanPathForMesh(target) << std::endl;
+        }
+    };
+
+    // One file: the serial mesh, rank 0 writes it.
     if (!save_as_one_file.empty()) {
-        if (rank == 0) std::cout << "\nSaving (SaveAsOne): " << save_as_one_file << std::endl;
-        pmesh->SaveAsOne(save_as_one_file);
+        if (rank == 0) std::cout << "\nSaving as one mesh: " << save_as_one_file << std::endl;
+        WriteParMeshAsOne(*pmesh, save_as_one_file);
+        CarryRecord(save_as_one_file);
     }
 
-    // Partitioned output: each rank saves via ParPrint() (parallel MFEM format)
-    // ParPrint() includes communication_groups, readable by ParMesh(comm, istream)
+    // Partitioned output: each rank writes its part in the parallel MFEM format
+    // ParMesh(comm, istream) reads, communication groups included.
     if (!output_dir.empty()) {
-        if (rank == 0) {
-            CreateDirectory(output_dir);
-        }
-        MPI_Barrier(MPI_COMM_WORLD);
+        MakeDirectoriesOnRoot(output_dir, MPI_COMM_WORLD);
 
         if (rank == 0) {
             std::cout << "\nSaving partitioned mesh to: " << output_dir << "/\n";
             std::cout << "  " << nprocs << " partition files (mesh.mesh.NNNNNN)\n";
         }
+        CarryRecord(MeshPartStem(output_dir));
 
         // Write partition files in batches to avoid Lustre MDS overload
         // at large rank counts (2000+)
@@ -551,11 +419,16 @@ int main(int argc, char* argv[]) {
             int batch_end = std::min(batch_start + batch_size, nprocs);
 
             if (rank >= batch_start && rank < batch_end) {
-                std::ostringstream fname;
-                fname << output_dir << "/mesh.mesh."
-                      << std::setfill('0') << std::setw(6) << rank;
-                std::ofstream ofs(fname.str());
-                pmesh->ParPrint(ofs);
+                const std::string fname = MeshPartPath(output_dir, rank);
+                std::ofstream ofs(fname);
+                // Not ParPrint on its own: the groups go out in the order
+                // the mfem#5639 workaround needs, as partition_mesh's do.
+                PrintParMeshWithSets(*pmesh, ofs);
+                ofs.close();
+                if (!ofs) {
+                    throw std::runtime_error("cannot write the partition " +
+                                             fname);
+                }
             }
 
             MPI_Barrier(MPI_COMM_WORLD);
@@ -583,4 +456,8 @@ int main(int argc, char* argv[]) {
 
     Mpi::Finalize();
     return 0;
+}
+
+int main(int argc, char* argv[]) {
+    return SEM::RunToolMain(argc, argv, Main);
 }

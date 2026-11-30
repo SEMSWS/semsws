@@ -1,0 +1,34 @@
+name: Whole Earth with surface relief -- the mesh
+
+simulation:
+  order: 4
+
+mesh:
+  type: cubed_sphere
+  # The 1D model the mesh is cut against, and the direction a station's
+  # latitude and longitude point in. Its depth is measured from the mesh's
+  # own free surface, not from this model's surface radius -- with relief
+  # the two differ by the relief. Read by the mesher and by the run alike.
+  model: prem
+  # No default: a mesh file does not record whether it was stretched onto
+  # the spheroid, and a wrong guess puts every station up to 14 km from
+  # where it belongs.
+  ellipticity: true
+  file: 3_topography.mesh
+  max_freq: 0.004
+  ppw: 5.0
+  cubed_sphere:
+    domain: ball
+    n_along: 16
+    geometry_order: 2
+    topography: /path/to/ETOPO1_Bed_g_gmt4.grd
+    # The relief is spread over this depth rather than being pressed into the
+    # top element. Radial strain is relief over this, so widening it is the
+    # only free way to make a deformation fit; narrowing it is what inverts
+    # elements.
+    taper_depth: 220000.0
+    # Geometry nodes the shortest surviving feature must span. The nodes are
+    # what carries the surface, so this is the whole of what the filter needs
+    # to know -- raising `geometry_order` packs them closer and keeps more
+    # relief, which is the trade that key is for.
+    topography_nodes: 5.0

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # 2D acoustic visualization demo: short simulation that exercises every
 # wavefield output format (glvis / paraview / gmt).
 

@@ -1,0 +1,13 @@
+PDE 2000 1 1 0 0 0.0 0.0 0.0 0.0 0.0 0.0 explosion
+event name:       scholte
+time shift:       0.0
+half duration:    6.0
+latorUTM:         600.0
+longorUTM:        600.0
+depth:            -295.0
+Mrr: 1e+19
+Mtt: 1e+19
+Mpp: 1e+19
+Mrt: 0.0
+Mrp: 0.0
+Mtp: 0.0

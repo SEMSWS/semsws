@@ -41,7 +41,6 @@ material:
       qmu: 9999
 boundary:
   dirichlet:
-  - 1
   - 2
   - 3
   - 4

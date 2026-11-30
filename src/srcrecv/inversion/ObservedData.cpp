@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file ObservedData.cpp
  * @brief Observed-data loader (HDF5 canonical format).
@@ -15,13 +16,18 @@
  */
 
 #include "srcrecv/ObservedData.hpp"
+#include "config/ConfigLoaders.hpp"
+#include "srcrecv/DatumPlacement.hpp"
 #include "srcrecv/HDF5ObservedReader.hpp"
 #include "srcrecv/ObservedResampler.hpp"
 #include "srcrecv/ObservedTypes.hpp"
 #include "srcrecv/Receiver.hpp"
 
 #include <algorithm>
+#include <map>
+#include <memory>
 #include <sstream>
+#include <string>
 #include <vector>
 
 namespace SEM {
@@ -46,6 +52,8 @@ void ExpandCatalog(const HDF5ObservedCatalog& cat,
             ObservedReceiver obs;
             obs.source_receiver = rentry.name;
             obs.position = rentry.position;
+            obs.height_above_boundary = rentry.height_above_boundary;
+            obs.has_height_above_boundary = rentry.has_height_above_boundary;
             obs.type = ch.type;
             obs.ncomp = ncomp;
             obs.num_samples = cat.n_samples;
@@ -53,11 +61,7 @@ void ExpandCatalog(const HDF5ObservedCatalog& cat,
             obs.t0 = static_cast<real_t>(cat.t0);
             obs.has_weight = ch.has_weight;
             obs.is_local = false;
-
-            // Name: "<receiver>/<channel>"  (no _cN suffix)
-            std::ostringstream nm;
-            nm << rentry.name << "/" << ObservedChannelName(ch.type);
-            obs.name = nm.str();
+            obs.das = rentry.das;
 
             out.push_back(std::move(obs));
         }
@@ -85,6 +89,15 @@ void ObservedData::Load(const std::string& path, int shot_id, int space_dim,
     BroadcastCatalog(comm);
 }
 
+void ObservedData::KeepTypes(const std::set<ReceiverType>& keep) {
+    std::vector<ObservedReceiver> kept;
+    kept.reserve(receivers_.size());
+    for (auto& r : receivers_) {
+        if (keep.count(r.type)) kept.push_back(std::move(r));
+    }
+    receivers_ = std::move(kept);
+}
+
 void ObservedData::LoadCatalogOnRank0(const std::string& path, int space_dim) {
     receivers_.clear();
     HDF5ObservedCatalog cat =
@@ -107,43 +120,69 @@ void ObservedData::BroadcastCatalog(MPI_Comm comm) {
     MPI_Bcast(&t0_, 1, MFEM_MPI_REAL_T, 0, comm);
 
     if (rank != 0) receivers_.resize(nrecv);
+    if (nrecv == 0) { return; }
 
+    // Packed, as CCObservedData does: four broadcasts for the whole catalog,
+    // where one per field per receiver was eight per receiver.
+    // Per receiver: type, ncomp, has_weight, has_height, name length.
+    constexpr int kInts = 5;
+    std::vector<int> ints(static_cast<size_t>(nrecv) * kInts);
+    // Per receiver: position, then height above the boundary.
+    const int nreal = space_dim_ + 1;
+    std::vector<real_t> reals(static_cast<size_t>(nrecv) * nreal);
+    std::string names;
+    if (rank == 0) {
+        for (int r = 0; r < nrecv; ++r) {
+            const ObservedReceiver& obs = receivers_[r];
+            int* i = &ints[static_cast<size_t>(r) * kInts];
+            i[0] = static_cast<int>(obs.type);
+            i[1] = obs.ncomp;
+            i[2] = obs.has_weight ? 1 : 0;
+            // The height too: only rank 0 opened the file, and every rank
+            // places the stations, so a rank that did not hear it would
+            // refuse a bundle the file does carry.
+            i[3] = obs.has_height_above_boundary ? 1 : 0;
+            i[4] = static_cast<int>(obs.source_receiver.size());
+            real_t* x = &reals[static_cast<size_t>(r) * nreal];
+            for (int d = 0; d < space_dim_; ++d) { x[d] = obs.position(d); }
+            x[space_dim_] = obs.height_above_boundary;
+            names += obs.source_receiver;
+        }
+    }
+    MPI_Bcast(ints.data(), nrecv * kInts, MPI_INT, 0, comm);
+    MPI_Bcast(reals.data(), nrecv * nreal, MFEM_MPI_REAL_T, 0, comm);
+    int names_len = static_cast<int>(names.size());
+    MPI_Bcast(&names_len, 1, MPI_INT, 0, comm);
+    if (rank != 0) { names.resize(static_cast<size_t>(names_len)); }
+    if (names_len > 0) { MPI_Bcast(&names[0], names_len, MPI_CHAR, 0, comm); }
+    // The gauges, which every rank locates.
+    std::vector<std::shared_ptr<const DasChannel>> das(static_cast<size_t>(nrecv));
+    if (rank == 0) {
+        for (int r = 0; r < nrecv; ++r) { das[r] = receivers_[r].das; }
+    }
+    BroadcastDasChannels(das, space_dim_, comm);
+    if (rank == 0) { return; }
+
+    size_t off = 0;
     for (int r = 0; r < nrecv; ++r) {
         ObservedReceiver& obs = receivers_[r];
-
-        // name
-        int nlen = static_cast<int>(obs.name.size());
-        MPI_Bcast(&nlen, 1, MPI_INT, 0, comm);
-        if (rank != 0) obs.name.resize(nlen);
-        if (nlen > 0) MPI_Bcast(&obs.name[0], nlen, MPI_CHAR, 0, comm);
-
-        // source_receiver (HDF5 group name)
-        int slen = static_cast<int>(obs.source_receiver.size());
-        MPI_Bcast(&slen, 1, MPI_INT, 0, comm);
-        if (rank != 0) obs.source_receiver.resize(slen);
-        if (slen > 0) MPI_Bcast(&obs.source_receiver[0], slen, MPI_CHAR, 0, comm);
-
-        // position
-        if (rank != 0) obs.position.SetSize(space_dim_);
-        MPI_Bcast(obs.position.GetData(), space_dim_, MFEM_MPI_REAL_T, 0, comm);
-
-        // Scalar fields
-        int type_int = static_cast<int>(obs.type);
-        MPI_Bcast(&type_int, 1, MPI_INT, 0, comm);
-        if (rank != 0) obs.type = static_cast<ReceiverType>(type_int);
-        MPI_Bcast(&obs.ncomp, 1, MPI_INT, 0, comm);
-
-        int hw = obs.has_weight ? 1 : 0;
-        MPI_Bcast(&hw, 1, MPI_INT, 0, comm);
-        if (rank != 0) obs.has_weight = (hw != 0);
-
-        if (rank != 0) {
-            obs.num_samples = num_samples_;
-            obs.dt = dt_;
-            obs.t0 = t0_;
-            obs.is_local = false;
-            // data/weight stay empty until FetchOwnedData
-        }
+        const int* i = &ints[static_cast<size_t>(r) * kInts];
+        obs.type = static_cast<ReceiverType>(i[0]);
+        obs.ncomp = i[1];
+        obs.has_weight = (i[2] != 0);
+        obs.has_height_above_boundary = (i[3] != 0);
+        obs.source_receiver = names.substr(off, static_cast<size_t>(i[4]));
+        off += static_cast<size_t>(i[4]);
+        const real_t* x = &reals[static_cast<size_t>(r) * nreal];
+        obs.position.SetSize(space_dim_);
+        for (int d = 0; d < space_dim_; ++d) { obs.position(d) = x[d]; }
+        obs.height_above_boundary = x[space_dim_];
+        obs.num_samples = num_samples_;
+        obs.dt = dt_;
+        obs.t0 = t0_;
+        obs.is_local = false;
+        obs.das = std::move(das[r]);
+        // data/weight stay empty until FetchOwnedData
     }
 }
 
@@ -168,9 +207,7 @@ void ObservedData::FetchOwnedData(const ReceiverArray& receivers,
     // walk receivers_ in the same order and the ReceiverArray walk must mirror
     // it (enum-sorted types, insertion-order within each type, matching
     // ExpandCatalog ordering when the probe order is also type-sorted).
-    //
-    // To be robust we look up each obs by (name, type) rather than relying on
-    // positional pairing.
+    // Each obs is looked up by (name, type), not by position.
     std::vector<HDF5ObservedReader::OwnedChannelRequest> reqs;
     struct ReqDest { int obs_idx; int comp; };
     std::vector<ReqDest> req_dest;
@@ -232,7 +269,7 @@ void ObservedData::FetchOwnedData(const ReceiverArray& receivers,
         }
 
         MFEM_VERIFY(static_cast<int>(res.data.size()) == nt,
-                    "HDF5 slab length mismatch for " << obs.name
+                    "HDF5 slab length mismatch for " << obs.Describe()
                     << " component " << dst.comp);
 
         const int c = dst.comp;
@@ -242,6 +279,14 @@ void ObservedData::FetchOwnedData(const ReceiverArray& receivers,
         if (obs.has_weight && res.has_weight) {
             for (int s = 0; s < nt; ++s) {
                 obs.weight(s, c) = static_cast<real_t>(res.weight[s]);
+            }
+            if (res.weight_in_zne) {
+                obs.weight_in_zne = true;
+                for (int r = 0; r < 3; ++r) {
+                    for (int q = 0; q < 3; ++q) {
+                        obs.zne_frame[r][q] = res.zne_frame[3 * r + q];
+                    }
+                }
             }
         } else {
             for (int s = 0; s < nt; ++s) obs.weight(s, c) = 1.0;
@@ -253,39 +298,90 @@ void ObservedData::FetchOwnedData(const ReceiverArray& receivers,
 // Phase 4: Align observed grid to simulation grid (auto-resample on mismatch)
 // =============================================================================
 
-void ObservedData::AlignToSimulation(int sim_nt, real_t sim_dt) {
+void ObservedData::PlaceOn(const VerticalReference& datum,
+                           mfem::ParMesh& mesh, Ray ray,
+                           const std::optional<real_t>& depth_below) {
+    if (!datum.IsProjected()) { return; }
+
+    // One entry per (station, channel), so a station recording three channels
+    // is projected three times onto the same answer; doing it per entry keeps
+    // this a plain list of what the consumers actually read, and all of it is
+    // projected in one collective.
+    std::map<std::string, std::unique_ptr<SurfaceProjector>> made;
+    std::vector<DatumRequest> points;
+    for (ObservedReceiver& r : receivers_) {
+        if (r.das) { continue; }   // the gauge is the operator, as written
+        // The bundle has to say. Its positions are where a run put the
+        // stations, so reading the vertical coordinate as an offset -- which
+        // is what a config's position means -- would move each of them by the
+        // height of the boundary. A bundle written without a datum has no
+        // offset to re-place from, and saying so beats moving them.
+        // `receivers.depth_below` states the offset for every station, as it
+        // does for the recording ones, so a bundle without one is placed too.
+        if (depth_below) {
+            TakeDepthBelow(*depth_below, r.height_above_boundary,
+                           r.has_height_above_boundary);
+        }
+        VerifyBundleStatesHeight(r.has_height_above_boundary, "receivers",
+                                 "station '" + r.source_receiver + "'");
+        points.push_back({&r.position, &datum,
+                          "station '" + r.source_receiver + "'",
+                          &r.height_above_boundary});
+    }
+    PlaceOnDatum(points, mesh, made, ray);
+}
+
+namespace {
+constexpr real_t kDtTol = static_cast<real_t>(1e-12);
+
+bool SameStart(real_t a, real_t b, real_t dt) {
+    return std::abs(a - b) <= real_t(1e-6) * dt;
+}
+}  // namespace
+
+std::string ObservedData::UncoveredWindow(int sim_nt, real_t sim_dt, real_t sim_t0) const {
+    // The slack is a sample's rounding where the windows start apart.
+    const bool same_t0 = SameStart(t0_, sim_t0, sim_dt);
+    const real_t slack = same_t0 ? kDtTol : std::max(kDtTol, real_t(1e-3) * sim_dt);
+    const real_t start = same_t0 ? t0_ : sim_t0;
+    const real_t obs_end = t0_ + dt_ * static_cast<real_t>(num_samples_ - 1);
+    const real_t sim_end = start + sim_dt * static_cast<real_t>(sim_nt - 1);
+    if (obs_end + slack >= sim_end && t0_ <= start + slack) { return ""; }
+    std::ostringstream err;
+    err << hdf5_path_ << ": the observed t-window [" << t0_ << ", " << obs_end
+        << "] (@t0 " << t0_ << ") does not cover the simulation's [" << start << ", "
+        << sim_end << "] (simulation.t0 " << sim_t0 << "). Regenerate the observed "
+        "file with a long enough record, or start the simulation where it starts.";
+    return err.str();
+}
+
+void ObservedData::AlignToSimulation(int sim_nt, real_t sim_dt, real_t sim_t0) {
     // Bit-exact grid match → no-op fast path.
-    constexpr real_t kDtTol = static_cast<real_t>(1e-12);
-    if (num_samples_ == sim_nt && std::abs(dt_ - sim_dt) <= kDtTol) {
+    const bool same_t0 = SameStart(t0_, sim_t0, sim_dt);
+    if (num_samples_ == sim_nt && std::abs(dt_ - sim_dt) <= kDtTol && same_t0) {
         return;
     }
-
-    // Window-coverage check (resample cannot fill a missing tail).
-    const real_t obs_end = t0_ + dt_ * static_cast<real_t>(num_samples_ - 1);
-    const real_t sim_end = t0_ + sim_dt * static_cast<real_t>(sim_nt - 1);
-    MFEM_VERIFY(obs_end + kDtTol >= sim_end,
-        "Observed t-window [" << t0_ << ", " << obs_end << "]"
-        " does not cover simulation [" << t0_ << ", " << sim_end << "]."
-        " Regenerate the observed file with a long enough record.");
+    const std::string uncovered = UncoveredWindow(sim_nt, sim_dt, sim_t0);
+    MFEM_VERIFY(uncovered.empty(), uncovered);
+    const real_t dst_t0 = same_t0 ? t0_ : sim_t0;
 
     int rank;
     MPI_Comm_rank(comm_, &rank);
     if (rank == 0) {
-        mfem::out << "[WARN] Observed grid (dt=" << dt_ << ", n=" << num_samples_
-                  << ") does not match simulation (dt=" << sim_dt
-                  << ", n=" << sim_nt << "). Auto-resampling via Lanczos(a=8)."
+        mfem::out << "[WARN] Observed grid (t0=" << t0_ << ", dt=" << dt_ << ", n="
+                  << num_samples_ << ") does not match simulation (t0=" << sim_t0
+                  << ", dt=" << sim_dt << ", n=" << sim_nt << "). Auto-resampling via Lanczos(a=8)."
                   << " Pre-process the observed file if unintentional." << std::endl;
     }
 
     const ObservedResampler::Method method = ObservedResampler::Method::Lanczos;
     const int lanczos_a = 8;
-    const real_t src_t0 = t0_;
 
     for (auto& obs : receivers_) {
         if (!obs.is_local) {
             obs.num_samples = sim_nt;
             obs.dt = sim_dt;
-            obs.t0 = src_t0;
+            obs.t0 = dst_t0;
             continue;
         }
 
@@ -300,7 +396,7 @@ void ObservedData::AlignToSimulation(int sim_nt, real_t sim_dt) {
             std::vector<real_t> dst_data(sim_nt);
             ObservedResampler::Resample(src_data.data(), obs.num_samples,
                                         obs.dt, obs.t0,
-                                        dst_data.data(), sim_nt, sim_dt, src_t0,
+                                        dst_data.data(), sim_nt, sim_dt, dst_t0,
                                         method, lanczos_a);
             for (int s = 0; s < sim_nt; ++s) new_data(s, c) = dst_data[s];
 
@@ -316,7 +412,7 @@ void ObservedData::AlignToSimulation(int sim_nt, real_t sim_dt) {
                 // make the L2 misfit (0.5*w*r^2*dt) negative.
                 ObservedResampler::Resample(src_w.data(), obs.num_samples,
                                             obs.dt, obs.t0,
-                                            dst_w.data(), sim_nt, sim_dt, src_t0,
+                                            dst_w.data(), sim_nt, sim_dt, dst_t0,
                                             ObservedResampler::Method::Linear,
                                             lanczos_a);
                 for (int s = 0; s < sim_nt; ++s)
@@ -330,10 +426,11 @@ void ObservedData::AlignToSimulation(int sim_nt, real_t sim_dt) {
         obs.weight = std::move(new_w);
         obs.num_samples = sim_nt;
         obs.dt = sim_dt;
-        obs.t0 = src_t0;
+        obs.t0 = dst_t0;
     }
     num_samples_ = sim_nt;
     dt_ = sim_dt;
+    t0_ = dst_t0;
 
     std::string err = ValidateCompatibility(sim_nt, sim_dt);
     MFEM_VERIFY(err.empty(),

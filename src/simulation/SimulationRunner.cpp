@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SimulationRunner.cpp
  * @brief Implementation of SimulationRunner template class
@@ -70,11 +71,13 @@ bool SimulationRunner<Dim>::Step(ParGridFunction& u, ParGridFunction& v,
         return false;
     }
 
-    // Time step (step index is 0-based: step=0,1,...,nt-1)
-    integrator_->Step(u, v, a, state_.time, dt_);
+    // Time step (step index is 0-based: step=0,1,...,nt-1). The time is formed
+    // from the index, not summed: see ExplicitTimeIntegrator::Step.
+    const real_t t_next = t0_ + (state_.step + 1) * dt_;
+    integrator_->Step(u, v, a, t_next, dt_);
 
     // Update time (but NOT step yet - callbacks use current step index)
-    state_.time += dt_;
+    state_.time = t_next;
 
     // Call callbacks BEFORE incrementing step
     // This ensures receivers record at current step index (0-based)

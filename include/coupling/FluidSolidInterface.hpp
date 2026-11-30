@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // FluidSolidInterface — per-GLL bookkeeping for Γ_fs plus gather/scatter
 // helpers that feed the φ − u_s coupling term in CoupledSimulationFacade.
 // Owns the auto-detected boundary attribute, per-GLL normal and J·w, and
@@ -9,6 +10,7 @@
 
 #include <mfem.hpp>
 #include <memory>
+#include <set>
 #include <vector>
 
 namespace SEM {
@@ -37,28 +39,33 @@ public:
      * fluid and solid GLL nodes at the interface by parent-face id.
      *
      * @param parent         parent ParMesh
-     * @param fluid_sub      fluid ParSubMesh (= CreateFromDomain(parent, {fluid_attr}))
-     * @param solid_sub      solid ParSubMesh (= CreateFromDomain(parent, {solid_attr}))
-     * @param fluid_attr     parent-mesh element attribute of the fluid domain
-     * @param solid_attr     parent-mesh element attribute of the solid domain
+     * @param fluid_sub      fluid ParSubMesh (= CreateFromDomain(parent, fluid_attrs))
+     * @param solid_sub      solid ParSubMesh (= CreateFromDomain(parent, solid_attrs))
+     * @param fluid_attrs    parent-mesh element attributes of the fluid domain
+     * @param solid_attrs    parent-mesh element attributes of the solid domain
      * @param fluid_fes      fluid scalar FES
      * @param solid_fes      solid vector FES (vdim=Dim)
      */
-    void Setup(ParMesh&               parent,
-               ParSubMesh&            fluid_sub,
-               ParSubMesh&            solid_sub,
-               int                    fluid_attr,
-               int                    solid_attr,
-               ParFiniteElementSpace& fluid_fes,
-               ParFiniteElementSpace& solid_fes);
+    void Setup(ParMesh&                parent,
+               ParSubMesh&             fluid_sub,
+               ParSubMesh&             solid_sub,
+               const std::vector<int>& fluid_attrs,
+               const std::vector<int>& solid_attrs,
+               ParFiniteElementSpace&  fluid_fes,
+               ParFiniteElementSpace&  solid_fes);
 
     // -----------------------------------------------------------------------
     // Interface metadata
     // -----------------------------------------------------------------------
 
-    /// Auto-detected boundary attribute shared by both submeshes at Γ_fs.
-    /// Valid only after Setup(); -1 otherwise.
-    int InterfaceAttribute() const { return interface_attr_; }
+    /// The boundary attributes the mesh names `fluid_solid`, shared by both
+    /// submeshes at Γ_fs. Valid only after Setup(); empty otherwise.
+    ///
+    /// A set, not one number: a mesh may have more than one such boundary, and
+    /// an Earth does as a matter of course -- the inner-core boundary and the
+    /// core-mantle boundary are both fluid against solid. Coupling only the
+    /// first would leave the other with no exchange across it and no error.
+    const std::set<int>& InterfaceAttributes() const { return interface_attrs_; }
 
     /// Number of interface quadrature points local to this rank. Zero on
     /// ranks that own no interface face.
@@ -68,7 +75,12 @@ public:
     const Vector& Normals() const { return normals_; }
 
     /// Per-quad face Jacobian determinant × quadrature weight. [i].
+    /// The quadrature weights, times the unit scale if SetUnitScale was called.
     const Vector& JacobianTimesWeight() const { return jacobian_w_; }
+
+    /// Multiply every interface weight by `s` (simulation.scaling: both
+    /// coupling terms carry 1/L^2 in scaled units). A power of two.
+    void SetUnitScale(real_t s);
 
     /// Per-quad physical coordinates (for diagnostics + analytic tests).
     /// Flattened: [i*Dim + d].
@@ -125,6 +137,11 @@ public:
      * input vector is indexed by fluid scalar DOF (same ordering as the
      * fluid ParFiniteElementSpace), so the caller typically passes the
      * acoustic operator's `phi_tt` RHS buffer.
+     *
+     * BeginSolidToFluid followed by FinishSolidToFluid. A step that has
+     * work which needs neither u_s's exchange nor the fluid RHS (the fluid
+     * stiffness) calls the two halves around it instead, so the messages
+     * travel while it runs.
      */
     void ApplySolidToFluidRHS(const ParGridFunction& u_s,
                               Vector&                fluid_rhs);
@@ -134,13 +151,28 @@ public:
      * supplied solid RHS vector at the cached solid vector VDOFs. The
      * caller passes the elastic operator's acceleration RHS buffer (the
      * one that already contains `f_u − K_s u_s`).
+     *
+     * BeginFluidToSolid followed by FinishFluidToSolid; see above.
      */
     void ApplyFluidToSolidRHS(const ParGridFunction& phi_tt,
                               Vector&                solid_rhs);
 
+    /// Pack u·n on the faces whose fluid side is on another rank and post
+    /// the sends and receives. Reads u_s only; the matching Finish must come
+    /// before any other Begin.
+    void BeginSolidToFluid(const ParGridFunction& u_s);
+    /// Add the local faces' term, wait for the messages Begin posted, and add
+    /// the remote faces' term. u_s must be the field Begin was given.
+    void FinishSolidToFluid(const ParGridFunction& u_s, Vector& fluid_rhs);
+
+    /// As BeginSolidToFluid, for φ_tt on the faces whose solid side is remote.
+    void BeginFluidToSolid(const ParGridFunction& phi_tt);
+    /// As FinishSolidToFluid, into the solid RHS.
+    void FinishFluidToSolid(const ParGridFunction& phi_tt, Vector& solid_rhs);
+
 private:
     // Set by Setup:
-    int  interface_attr_ = -1;
+    std::set<int> interface_attrs_;
     int  num_local_quad_ =  0;
 
     // Non-owning references (valid while owning facade is alive).
@@ -149,8 +181,11 @@ private:
     ParSubMesh*            solid_sub_ = nullptr;
     ParFiniteElementSpace* fluid_fes_ = nullptr;
     ParFiniteElementSpace* solid_fes_ = nullptr;
-    int fluid_attr_ = 0;
-    int solid_attr_ = 0;
+    /// Element attributes of each domain, used to classify a parent face whose
+    /// two elements live on different ranks. Sets rather than single values: a
+    /// domain can be several attributes and need not be connected.
+    std::set<int> fluid_attrs_;
+    std::set<int> solid_attrs_;
 
     // Cached per-quadrature data. Layouts are documented on the accessor
     // comments above. UseDevice(true) so the forall kernels can read the
@@ -176,18 +211,28 @@ private:
     struct RemoteFaceRecord {
         int          peer_rank   = -1;
         int          parent_face = -1;      // rank-local parent face id (debug)
-        HYPRE_BigInt canonical_key = 0;     // GLOBAL min scalar TDOF in the face —
-                                            // same integer on every rank that
-                                            // holds this face, used to pair
-                                            // sender/receiver records.
-        Array<int>   my_dofs;               // scalar fluid DOFs (fluid-owned)
+        std::vector<HYPRE_BigInt> canonical_key;  // the face's global scalar
+                                       // TDOFs, ascending: an identity for the
+                                       // face that both ranks compute the same
+                                       // way and that no two faces share (the
+                                       // minimum alone is shared by faces
+                                       // meeting at that node).
+        std::vector<int>    my_dofs;        // scalar fluid DOFs (fluid-owned)
                                             // OR scalar solid DOFs (solid-owned)
-        Vector       normals;               // [N × Dim]
-        Vector       jacobianw;             // [N]
-        int          buf_offset  = 0;       // position in exchange buffer
+        std::vector<real_t> normals;        // [N × Dim]
+        std::vector<real_t> jacobianw;      // [N]
     };
-    std::vector<RemoteFaceRecord> remote_fluid_owned_;  // we own fluid side
-    std::vector<RemoteFaceRecord> remote_solid_owned_;  // we own solid side
+
+    // The records, sorted by (peer, face) in Setup and laid end to end: entry
+    // i of each array is entry i of the exchange buffer of its direction, so
+    // a pack or a scatter is one forall over every remote face at once.
+    // Fluid-owned faces need no normal: the fluid term is jw·(u·n), and u·n
+    // arrives already contracted.
+    Array<int> remote_fluid_dofs_;     // [num_remote_fluid_owned_quad_]
+    Vector     remote_fluid_jw_;       // [num_remote_fluid_owned_quad_]
+    Array<int> remote_solid_dofs_;     // [num_remote_solid_owned_quad_], scalar
+    Vector     remote_solid_normals_;  // [num_remote_solid_owned_quad_ × Dim]
+    Vector     remote_solid_jw_;       // [num_remote_solid_owned_quad_]
 
     // Per-peer exchange schedule. peer_ranks_ lists the unique peers we
     // have at least one remote face with. For each peer k:
@@ -207,19 +252,35 @@ private:
     //   fluid_owned_buf_: size = num_remote_fluid_owned_quad_
     //   solid_owned_buf_: size = num_remote_solid_owned_quad_
     // Use pattern:
-    //   ApplySolidToFluidRHS — pack u·n into solid_owned_buf_ (SEND),
-    //                         receive into fluid_owned_buf_ (RECV).
-    //   ApplyFluidToSolidRHS — pack φ_tt into fluid_owned_buf_ (SEND),
-    //                         receive into solid_owned_buf_ (RECV).
+    //   solid → fluid — pack u·n into solid_owned_buf_ (SEND),
+    //                   receive into fluid_owned_buf_ (RECV).
+    //   fluid → solid — pack φ_tt into fluid_owned_buf_ (SEND),
+    //                   receive into solid_owned_buf_ (RECV).
     // Both buffers declared UseDevice(true) so the remote exchange can
     // feed device pointers directly to GPU-aware MPI_Isend/Irecv when
-    // available (Read/ReadWrite), or fall back to HostRead/HostReadWrite
-    // otherwise.
+    // available, or stage through host memory otherwise.
     Vector fluid_owned_buf_;
     Vector solid_owned_buf_;
 
+    // The requests of the exchange in flight, sized once in Setup (two per
+    // peer at most) so a step allocates nothing. pending_tag_ is the tag of
+    // the direction a Begin posted and its Finish has not yet completed, 0
+    // when none is.
+    std::vector<MPI_Request> reqs_;
+    int nreqs_       = 0;
+    int pending_tag_ = 0;
+
+    /// Post the receives and sends of one direction: `send` holds what this
+    /// rank owns the source side of, `recv` what it owns the target side of.
+    void PostExchange(const Vector& send, const std::vector<int>& send_counts,
+                      const std::vector<int>& send_displs,
+                      Vector& recv, const std::vector<int>& recv_counts,
+                      const std::vector<int>& recv_displs, int tag);
+    /// Complete what PostExchange posted under `tag`.
+    void WaitExchange(int tag);
+
     // --- internal helpers ---
-    static int DetectInterfaceAttribute(const ParMesh&       parent,
+    static std::set<int> DetectInterfaceAttributes(const ParMesh&       parent,
                                         const ParSubMesh&    fluid_sub,
                                         const ParSubMesh&    solid_sub);
 };

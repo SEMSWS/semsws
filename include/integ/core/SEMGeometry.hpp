@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file SEMGeometry.hpp
  * @brief Dimension-templated geometry data structures for SEM integrators
  *
- * Provides SEMGeometry<DIM> struct that stores all geometric data needed
+ * Provides SEMGeometry<Dim>, which stores all geometric data needed
  * for SEM integration: inverse Jacobian, determinant, shape derivatives,
  * quadrature weights, and lexicographic ordering.
  */
@@ -11,6 +12,10 @@
 #define SEM_GEOMETRY_HPP
 
 #include <mfem.hpp>
+#include <memory>
+#include <vector>
+#include "integ/core/PerSpace.hpp"
+#include "integ/core/PointView.hpp"
 
 namespace SEM {
 
@@ -18,210 +23,70 @@ namespace SEM {
 using namespace mfem;
 
 /**
- * @brief 2D geometry data for SEM integrators
+ * @brief Geometry of a tensor-product GLL mesh in Dim dimensions
  *
- * Stores inverse Jacobian and detJ in packed layout for memory bandwidth optimization:
- *   invJ_packed[5, ngll, ngll, ne] - interleaved for cache efficiency
- *   Components: 0=j00, 1=j01, 2=j10, 3=j11, 4=detJ
+ * The inverse Jacobian and detJ, packed per point for memory bandwidth, and
+ * the 1D tables of the GLL rule, which are the same in every direction:
+ *   invJ_packed[kInvJComps, ngll, ngll[, ngll], ne], the component fastest
  *
- * Legacy AoS layout (deprecated, kept for compatibility):
- *   invJ[base*4 + 0] = ∂ξ/∂x
- *   invJ[base*4 + 1] = ∂η/∂y
- *   invJ[base*4 + 2] = ∂ξ/∂y
- *   invJ[base*4 + 3] = ∂η/∂x
+ * 3D, 10 components: 0-8 = invJ, row-major (j00 j01 j02 j10 ... j22), 9 = detJ.
+ *
+ * 2D, 5 components: 0=dxi/dx, 1=deta/dy, 2=dxi/dy, 3=deta/dx, 4=detJ. That is
+ * the diagonal first and then the off-diagonal, the order the 2D kernels
+ * consume them in. Row-major -- what the 3D layout is -- would be (dxi/dx,
+ * dxi/dy, deta/dx, deta/dy) instead, so slots 1, 2 and 3 all differ between
+ * the two.
+ *
+ * Written as j00/j01/j10/j11 it reads as row-major and is wrong. What that
+ * costs is worth stating, because it is not symmetric. A kernel written from
+ * the row-major reading forms
+ *
+ *   du/dx = u_xi * slot0 + u_eta * slot2   -- right on an axis-aligned mesh,
+ *                                             since both stray terms vanish;
+ *                                             wrong on a deformed one
+ *   du/dy = u_xi * slot1 + u_eta * slot3   -- wrong on every mesh: it
+ *                                             multiplies the xi-derivative by
+ *                                             the eta metric
+ *
+ * so the mislabelling breaks loudly in y and quietly in x.
  */
-struct SEMGeometry2D {
-    // Packed inverse Jacobian + detJ: [5, ngll, ngll, ne]
-    // Layout: invJ_packed(comp, ix, iy, e) where comp: 0-3=invJ, 4=detJ
-    // Components: 0=j00, 1=j01, 2=j10, 3=j11, 4=detJ
+template <int Dim>
+struct SEMGeometry {
+    static constexpr int kInvJComps = (Dim == 2) ? 5 : 10;
+    static constexpr int kDetJ = kInvJComps - 1;
+
     Vector invJ_packed;
 
-    // Legacy: Inverse Jacobian: [ne * ngll^2 * 4] in AoS layout (deprecated)
-    Vector invJ;
-
-    // Legacy: Determinant of Jacobian: [ne * ngll^2] (deprecated)
-    Vector detJ;
-
-    // Shape function derivatives: [ngll * ngll]
-    // Note: x/y directions use the same shape functions (tensor product element)
-    Vector dxshape, dyshape;         // Unweighted
-    Vector dxshape_w, dyshape_w;     // Weighted by quadrature
-
-    // Quadrature weights: [ngll]
-    // Note: x/y directions use the same GLL weights (tensor product element)
-    Vector wx, wy;
-
-    // Lexicographic ordering: [ngll^2]
-    Array<int> lex_ordering;
-
-    // State
-    int order = 0;
-    int ngll = 0;
-    int ne = 0;
-
-    // Cached device pointers (set during SyncToDevice, use d_ prefix)
-    const real_t* d_invJ_packed = nullptr;
-    const real_t* d_invJ = nullptr;
-    const real_t* d_detJ = nullptr;
-    const real_t* d_dxshape = nullptr;
-    const real_t* d_dyshape = nullptr;
-    const real_t* d_dxshape_w = nullptr;
-    const real_t* d_dyshape_w = nullptr;
-    const real_t* d_wx = nullptr;
-    const real_t* d_wy = nullptr;
-
-    /// Check if geometry has been computed
-    bool IsValid() const { return invJ_packed.Size() > 0; }
-
-    /// Enable GPU memory for all vectors
-    void EnableDevice() {
-        invJ_packed.UseDevice(true);
-        invJ.UseDevice(true);
-        detJ.UseDevice(true);
-        dxshape.UseDevice(true);
-        dyshape.UseDevice(true);
-        dxshape_w.UseDevice(true);
-        dyshape_w.UseDevice(true);
-        wx.UseDevice(true);
-        wy.UseDevice(true);
-    }
-
-    /// Force host→device sync and cache device pointers (call after EnableDevice)
-    void SyncToDevice() {
-        d_invJ_packed = invJ_packed.Read();
-        d_invJ = invJ.Read();
-        d_detJ = detJ.Read();
-        d_dxshape = dxshape.Read();
-        d_dyshape = dyshape.Read();
-        d_dxshape_w = dxshape_w.Read();
-        d_dyshape_w = dyshape_w.Read();
-        d_wx = wx.Read();
-        d_wy = wy.Read();
-    }
-
-    /// Check if device pointers are cached
-    bool IsDeviceReady() const { return d_invJ_packed != nullptr; }
-
-    /// Compute geometry from finite element space
-    void Compute(const FiniteElementSpace& fes);
-
-    /// Memory usage in bytes
-    size_t MemoryUsage() const;
-
-    // =========================================================================
-    // View Factory Methods (Zero-Overhead MFEM-style access)
-    // =========================================================================
-
-    /// Shape derivative view [ngll, ngll]
-    /// Data stored row-major: data[i * ngll + k]
-    /// MFEM Reshape column-major: view(a, b) = data[a + b * ngll]
-    /// Phase 1 gradient: need data[ix * ngll + k] → use dshape(k, ix)
-    /// Phase 2 scatter:  need data[k * ngll + ix] → use dshape_w(ix, k)
-    /// Note: Same shape derivatives for x/y directions (tensor product element)
-    auto ViewDShape() const { return Reshape(dxshape.Read(), ngll, ngll); }
-    auto ViewDShapeW() const { return Reshape(dxshape_w.Read(), ngll, ngll); }
-
-    /// Legacy: Directional shape derivative views (deprecated, use ViewDShape)
-    auto ViewDxShape() const { return Reshape(dxshape.Read(), ngll, ngll); }
-    auto ViewDyShape() const { return Reshape(dyshape.Read(), ngll, ngll); }
-    auto ViewDxShapeW() const { return Reshape(dxshape_w.Read(), ngll, ngll); }
-    auto ViewDyShapeW() const { return Reshape(dyshape_w.Read(), ngll, ngll); }
-
-    /// Quadrature weight view [ngll]
-    /// Note: Same GLL weights for x/y directions (tensor product element)
-    auto ViewWgll() const { return Reshape(wx.Read(), ngll); }
-
-    /// Legacy: Directional quadrature weight views (deprecated, use ViewWgll)
-    auto ViewWx() const { return Reshape(wx.Read(), ngll); }
-    auto ViewWy() const { return Reshape(wy.Read(), ngll); }
-
-    /// Packed inverse Jacobian + detJ view [5, ngll, ngll, ne]
-    /// Access: invJ_packed(comp, ix, iy, e)
-    /// Components: 0=j00, 1=j01, 2=j10, 3=j11, 4=detJ
-    auto ViewInvJPacked() const { return Reshape(invJ_packed.Read(), 5, ngll, ngll, ne); }
-
-    /// Legacy: DetJ view [ngll^2, ne] - access: detJ(gll_idx, e) (deprecated)
-    auto ViewDetJ() const { return Reshape(detJ.Read(), ngll * ngll, ne); }
-
-    /// Legacy: InvJ view [ngll^2 * 4, ne] - AoS layout (deprecated)
-    auto ViewInvJ() const { return Reshape(invJ.Read(), ngll * ngll * 4, ne); }
-};
-
-
-/**
- * @brief 3D geometry data for SEM integrators
- *
- * Stores inverse Jacobian and detJ in packed layout for memory bandwidth optimization:
- *   invJ_packed[10, ngll, ngll, ngll, ne] - interleaved for cache efficiency
- *   Components: 0-8 = invJ (row-major), 9 = detJ
- */
-struct SEMGeometry3D {
-    // Packed inverse Jacobian + detJ: [10, ngll, ngll, ngll, ne]
-    // Layout: invJ_packed(comp, ix, iy, iz, e) where comp: 0-8=invJ, 9=detJ
-    // Components: 0=j00, 1=j01, 2=j02, 3=j10, 4=j11, 5=j12, 6=j20, 7=j21, 8=j22, 9=detJ
-    Vector invJ_packed;
-
-    // Shape function derivatives: [ngll * ngll]
-    // Note: x/y/z directions use the same shape functions (tensor product element)
-    Vector dxshape;         // Unweighted (same for all directions)
-    Vector dxshape_w;       // Weighted by quadrature (same for all directions)
-
-    // Quadrature weights: [ngll]
-    // Note: x/y/z directions use the same GLL weights (tensor product element)
+    // 1D shape function derivatives, plain and weighted by quadrature, and
+    // the 1D quadrature weights: [ngll * ngll] and [ngll]
+    Vector dxshape, dxshape_w;
     Vector wgll;
 
-    // Pre-computed weight products: [ngll * ngll]
-    Vector wgllwgll_xy, wgllwgll_xz, wgllwgll_yz;
-
-    // Lexicographic ordering: [ngll^3]
-    Array<int> lex_ordering;
-
-    // State
     int order = 0;
     int ngll = 0;
     int ne = 0;
 
-    // Cached device pointers (set during SyncToDevice, use d_ prefix)
-    const real_t* d_invJ_packed = nullptr;
-    const real_t* d_dxshape = nullptr;
-    const real_t* d_dxshape_w = nullptr;
-    const real_t* d_wgll = nullptr;
-    const real_t* d_wgllwgll_xy = nullptr;
-    const real_t* d_wgllwgll_xz = nullptr;
-    const real_t* d_wgllwgll_yz = nullptr;
+    /// Compute geometry from finite element space
+    void Compute(const FiniteElementSpace& fes);
+
+    /// Whether this is the geometry of `fes` (PerSpace).
+    bool Fits(const FiniteElementSpace& fes) const;
 
     /// Check if geometry has been computed
     bool IsValid() const { return invJ_packed.Size() > 0; }
 
     /// Enable GPU memory for all vectors
     void EnableDevice() {
-        invJ_packed.UseDevice(true);
-        dxshape.UseDevice(true);
-        dxshape_w.UseDevice(true);
-        wgll.UseDevice(true);
-        wgllwgll_xy.UseDevice(true); wgllwgll_xz.UseDevice(true); wgllwgll_yz.UseDevice(true);
+        for (Vector* v : {&invJ_packed, &dxshape, &dxshape_w, &wgll}) { v->UseDevice(true); }
     }
 
-    /// Force host→device sync and cache device pointers (call after EnableDevice)
+    /// Force host→device sync (call after EnableDevice)
     void SyncToDevice() {
-        // Sync and cache pointers
-        d_invJ_packed = invJ_packed.Read();
-        d_dxshape = dxshape.Read();
-        d_dxshape_w = dxshape_w.Read();
-        d_wgll = wgll.Read();
-        d_wgllwgll_xy = wgllwgll_xy.Read();
-        d_wgllwgll_xz = wgllwgll_xz.Read();
-        d_wgllwgll_yz = wgllwgll_yz.Read();
+        for (Vector* v : {&invJ_packed, &dxshape, &dxshape_w, &wgll}) { v->Read(); }
     }
 
-    /// Check if device pointers are cached
-    bool IsDeviceReady() const { return d_invJ_packed != nullptr; }
-
-    /// Compute geometry from finite element space
-    void Compute(const FiniteElementSpace& fes);
-
-    /// Memory usage in bytes
-    size_t MemoryUsage() const;
+    /// invJ_packed of the space; a step of Compute, public for nvcc.
+    void ComputeInverseJacobian(const FiniteElementSpace& fes);
 
     // =========================================================================
     // View Factory Methods (Zero-Overhead MFEM-style access)
@@ -232,41 +97,101 @@ struct SEMGeometry3D {
     /// MFEM Reshape column-major: view(a, b) = data[a + b * ngll]
     /// Phase 1 gradient: need data[ix * ngll + k] → use dshape(k, ix)
     /// Phase 2 scatter:  need data[k * ngll + ix] → use dshape_w(ix, k)
-    /// Note: Same shape derivatives for x/y/z directions (tensor product element)
+    /// Note: Same shape derivatives for every direction (tensor product element)
     auto ViewDShape() const { return Reshape(dxshape.Read(), ngll, ngll); }
     auto ViewDShapeW() const { return Reshape(dxshape_w.Read(), ngll, ngll); }
 
-    /// Quadrature weight view [ngll]
-    /// Note: Same GLL weights for x/y/z directions (tensor product element)
+    /// Quadrature weight view [ngll], the same for every direction
     auto ViewWgll() const { return Reshape(wgll.Read(), ngll); }
 
-    /// Packed inverse Jacobian + detJ view [10, ngll, ngll, ngll, ne]
-    /// Access: invJ_packed(comp, ix, iy, iz, e)
-    /// Components: 0=j00, 1=j01, 2=j02, 3=j10, 4=j11, 5=j12, 6=j20, 7=j21, 8=j22, 9=detJ
-    auto ViewInvJPacked() const { return Reshape(invJ_packed.Read(), 10, ngll, ngll, ngll, ne); }
+    /// (comp, ix, iy[, iz], e); see the class for the components
+    auto ViewInvJPacked() const {
+        return CompPointView<Dim>(invJ_packed.Read(), kInvJComps, ngll, ne);
+    }
+
+    /// The same view over host memory.
+    ///
+    /// `Read()` returns a device pointer under a CUDA or HIP backend; a loop
+    /// over `HostRead` data beside it wants this one. On a CPU build the two
+    /// are the same pointer, so taking the wrong one has never shown there.
+    auto HostViewInvJPacked() const {
+        return CompPointView<Dim>(invJ_packed.HostRead(), kInvJComps, ngll, ne);
+    }
 };
+
+using SEMGeometry2D = SEMGeometry<2>;
+using SEMGeometry3D = SEMGeometry<3>;
 
 
 /**
- * @brief Dimension-templated geometry selector
+ * @brief The quadrature measure `w_q detJ_q` at every GLL point of `fes`
  *
- * Usage:
- *   SEMGeometry<2>::Type geom2d;  // SEMGeometry2D
- *   SEMGeometry<3>::Type geom3d;  // SEMGeometry3D
+ * In the MaterialField layout, `ix + iy*ngll (+ iz*ngll^2) + e*ngll^dim`, and
+ * from the same geometry the kernels integrate with. A sensitivity kernel is
+ * stored as a density, so `w detJ` is what turns it into a gradient: field_dot
+ * contracts with it, lbfgs_direction pairs with it and field_raw writes it
+ * for the Python side. One definition, so the three cannot disagree.
+ * Products are taken in double.
  */
-template<int Dim>
-struct SEMGeometry;
+std::vector<double> GllMeasure(const FiniteElementSpace& fes);
 
-template<>
-struct SEMGeometry<2> {
-    using Type = SEMGeometry2D;
-};
+/// The same from a geometry already computed (a stiffness integrator's).
+template <int Dim>
+std::vector<double> GllMeasure(const SEMGeometry<Dim>& geom);
 
-template<>
-struct SEMGeometry<3> {
-    using Type = SEMGeometry3D;
-};
+/**
+ * @brief Volume-weighted means at the local DOFs of fields given per GLL point
+ *
+ * Field l at point p is `per_point[p + npts*l]` (the GllMeasure layout); its
+ * mean at local DOF i over the points that share it, weighted by `measure`
+ * (GllMeasure's `w detJ`), is
+ * `out[i + vsize*l]`, and the weight summed there is `vol[i]`. The sums run
+ * over every rank sharing a DOF, so all copies of one agree.
+ */
+void NodalMeans(const mfem::ParFiniteElementSpace& fes, const int* gather_map,
+                const std::vector<double>& measure, const real_t* per_point,
+                int n_fields, Vector& out, Vector& vol);
 
+/**
+ * @brief The acoustic flux metric D = detJ (1/rho) invJ invJ^T at every point
+ *
+ * The weak form of div((1/rho) grad p) needs the reference gradient only
+ * through this symmetric matrix: the reference flux is D times the reference
+ * gradient. A scalar kernel that reads D streams 3 reals a point in 2D and 6
+ * in 3D, where invJ, detJ and 1/rho are 6 and 11. Formed in double from the
+ * packed geometry and `inv_rho` (point order ix, iy[, iz], e) and rounded
+ * once. Interleaved per point like invJ_packed, (comp, ix, iy[, iz], e):
+ *   2D  0 = D_xi_xi, 1 = D_eta_eta, 2 = D_xi_eta
+ *   3D  0 = D_xi_xi, 1 = D_eta_eta, 2 = D_zeta_zeta,
+ *       3 = D_xi_eta, 4 = D_xi_zeta, 5 = D_eta_zeta
+ * D depends on 1/rho, so it belongs to the integrator built on that 1/rho,
+ * not to the shared geometry.
+ */
+void AcousticFluxMetric(const SEMGeometry2D& geom, const Vector& inv_rho, Vector& metric);
+void AcousticFluxMetric(const SEMGeometry3D& geom, const Vector& inv_rho, Vector& metric);
+
+/// The geometry of `fes` to hold (PerSpace).
+template <int Dim>
+std::shared_ptr<SEMGeometry<Dim>> GeometryOf(const mfem::FiniteElementSpace& fes)
+{
+    return HoldOnSpace<SEMGeometry<Dim>>(fes);
+}
+
+/// The geometry an integrator holds for `fes`, else `own`, computed for it.
+template <int Dim>
+const SEMGeometry<Dim>* SharedGeometry(const mfem::FiniteElementSpace& fes,
+                                       SEMGeometry<Dim>& own)
+{
+    return SharedOnSpace(fes, own);
+}
+
+/// The tensor GLL rule of `order` in `dim` dimensions, one per (dim, order)
+/// for the whole run. MFEM caches what it computes on a rule -- a mesh's
+/// geometric factors, a space's quadrature interpolators -- keyed by the
+/// rule's address, so a rule made on the stack left a dangling key behind:
+/// a later rule at the same address was handed the stale entry, or read
+/// through it.
+const mfem::IntegrationRule& GllTensorRule(int dim, int order);
 
 }  // namespace SEM
 

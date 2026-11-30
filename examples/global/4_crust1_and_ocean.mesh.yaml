@@ -1,0 +1,36 @@
+name: Whole Earth with a laterally varying crust and the ocean as a load -- the mesh
+
+simulation:
+  order: 4
+
+mesh:
+  type: cubed_sphere
+  # The 1D model the mesh is cut against, and the direction a station's
+  # latitude and longitude point in. Its depth is measured from the mesh's
+  # own free surface, not from this model's surface radius -- with relief
+  # the two differ by the relief. Read by the mesher and by the run alike.
+  model: prem
+  # No default: a mesh file does not record whether it was stretched onto
+  # the spheroid, and a wrong guess puts every station up to 14 km from
+  # where it belongs.
+  ellipticity: true
+  file: 4_crust1_and_ocean.mesh
+  max_freq: 0.004
+  ppw: 5.0
+  cubed_sphere:
+    domain: ball
+    n_along: 16
+    geometry_order: 2
+    topography: /path/to/ETOPO1_Bed_g_gmt4.grd
+    # Put the Moho on the crustal model's own surface too, not just its
+    # velocities into the elements. Leave it out and the band boundary stays a
+    # sphere at PREM's 24.40 km while the crust is mapped into it; with it the
+    # two agree and that mapping is the identity.
+    moho: crust1
+
+# The crust the Moho is put on, which then also sizes the elements. It has to
+# be named: moho: crust1 does not read CRUST1.0 by default.
+material:
+  crust1:
+    enabled: true
+    directory: crust1
