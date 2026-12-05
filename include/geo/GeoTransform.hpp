@@ -86,7 +86,6 @@ public:
     /// against one needs this to undo the stretch first.
     const EllipticityModel* Spheroid() const { return ellipticity_.get(); }
     bool HasEllipticity() const { return ellipticity_ != nullptr; }
-    const char* ModelName() const { return model_->Name(); }
 
 private:
     /// Geocentric colatitude [rad] from whichever latitude convention is in use.

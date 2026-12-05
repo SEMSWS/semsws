@@ -131,9 +131,6 @@ public:
 
     const char* Name() const override { return "crust1-moho"; }
 
-    /// The width the field was smoothed with [m]; zero if it was not.
-    double FilterWidth() const { return sigma_; }
-
     /// Shallowest and deepest radius in the smoothed field [m], for the mesh
     /// report and for bounding how far the fit has to move a node.
     void RadiusRange(double& lowest, double& highest) const;

@@ -64,9 +64,6 @@ public:
     /// eps at the surface. For the Earth with PREM this is 1/299.8.
     double SurfaceEpsilon() const { return epsilon_.back(); }
 
-    /// The flattening f = eps(R) implied by the model.
-    double Flattening() const { return SurfaceEpsilon(); }
-
     /**
      * @brief Stretch a point from the reference sphere onto the spheroid.
      *

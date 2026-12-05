@@ -1,4 +1,4 @@
-# The SPECFEM3D_GLOBE runs behind `ref_prem` and `ref_aniso`
+# The SPECFEM3D_GLOBE runs behind `ref_prem`, `ref_aniso` and `ref_ti_prem`
 
 SPECFEM3D_GLOBE v8.1.0 (`b6fa4b6`). Start from that version's own
 `DATA/Par_file` and give it the values below.
@@ -12,7 +12,7 @@ SPECFEM3D_GLOBE v8.1.0 (`b6fa4b6`). Start from that version's own
 | `GAMMA_ROTATION_AZIMUTH` | 0 |
 | `NEX_XI`, `NEX_ETA` | 96 |
 | `NPROC_XI`, `NPROC_ETA` | 2 |
-| `MODEL` | `1D_isotropic_prem` for `ref_prem`, `1D_isotropic_prem_semsws_aniso` (below) for `ref_aniso` |
+| `MODEL` | `1D_isotropic_prem` for `ref_prem`, `1D_isotropic_prem_semsws_aniso` (below) for `ref_aniso`, `1D_transversely_isotropic_prem` for `ref_ti_prem` |
 | `OCEANS`, `ELLIPTICITY`, `TOPOGRAPHY`, `GRAVITY`, `ROTATION`, `ATTENUATION` | false |
 | `RECORD_LENGTH_IN_MINUTES` | 4 |
 | `REGIONAL_MESH_CUTOFF`, `REGIONAL_MESH_CUTOFF_DEPTH` | true, 400 km |
@@ -23,7 +23,9 @@ SPECFEM3D_GLOBE v8.1.0 (`b6fa4b6`). Start from that version's own
 | `NTSTEP_BETWEEN_OUTPUT_SAMPLE`, `OUTPUT_SEISMOS_ASCII_TEXT` | 1, true |
 | `ROTATE_SEISMOGRAMS_RT`, `RECEIVERS_CAN_BE_BURIED` | false, true |
 
-`STATIONS` and `CMTSOLUTION` (the same in both runs) are the files used.
+`STATIONS` and `CMTSOLUTION` (the same in every run) are the files used.
+
+`ref_ti_prem` is the unmodified code.
 
 `ref_aniso` needed two additions to the code, as there is no input for a
 constant tensor in each point's local frame:
