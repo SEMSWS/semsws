@@ -301,46 +301,112 @@ jobs:
         run: python3 -m pytest driver/tests -q
 
       # -----------------------------------------------------------------
-      # The solver suites: consistency, waveform and coupling. These launch
-      # the real binary over generated meshes, several of them as 4-rank MPI
-      # jobs, and take the better part of an hour on this machine. That is
-      # why they are not on every push -- but "not on every push" had become
-      # "never", and a suite nothing runs is a suite that decays. They run on
-      # the nightly schedule and whenever the workflow is dispatched by hand.
-      #
-      # `--build-dir build` is required: test/conftest.py defaults it to a
-      # path that is right for a different checkout layout.
-      #
-      # continue-on-error is deliberately NOT set. A red nightly is the
-      # signal; a nightly that cannot go red is the state this replaces.
+      # The solver suites run in the `suites` job below, split over several
+      # runners: in one step the consistency suite alone outran 150 minutes.
+      # They need only the executables and the dependency libraries, so the
+      # executables go across as an artifact (no objects, no unit tests) and
+      # the dependencies come from the same cache.
       # -----------------------------------------------------------------
-      # One step per suite, and the later ones run even when an earlier one
-      # failed (`!cancelled()`): a nightly that stops at the first red tells
-      # you less than one that reports all three, and these are slow enough
-      # that you do not want to learn about them one night at a time.
-      - name: Run the consistency suite
+      - name: Stage the executables for the suites
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        timeout-minutes: 150
-        working-directory: test
-        env:
-          OMPI_MCA_rmaps_base_oversubscribe: "yes"
-          OMPI_MCA_btl_vader_single_copy_mechanism: none
-        run: python3 -m pytest consistency -q --build-dir ../build
+        run: |
+          find build/src build/mesher -maxdepth 2 -type f -executable \
+              ! -path '*/CMakeFiles/*' > staged.txt
+          ls build/precision.txt build/CMakeCache.txt >> staged.txt 2>/dev/null || true
+          tar -czf semsws-bin.tgz -T staged.txt
 
-      - name: Run the waveform suite
-        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-        timeout-minutes: 120
-        working-directory: test
-        env:
-          OMPI_MCA_rmaps_base_oversubscribe: "yes"
-          OMPI_MCA_btl_vader_single_copy_mechanism: none
-        run: python3 -m pytest waveform -q --build-dir ../build
+      - name: Upload the executables
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: semsws-bin
+          path: semsws-bin.tgz
+          retention-days: 2
 
-      - name: Run the coupling suite
-        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-        timeout-minutes: 120
+  # -------------------------------------------------------------------
+  # The solver suites: consistency, waveform and coupling. These launch the
+  # real binary over generated meshes, several of them as 4-rank MPI jobs.
+  # Not on every push, for their cost; on the nightly schedule and whenever
+  # the workflow is dispatched by hand, so they do not decay unrun.
+  #
+  # Each suite is cut into shards by file (every n-th file of the sorted
+  # list), one runner a shard, all at once. fail-fast is off: a nightly that
+  # stops at the first red tells you less than one that reports them all.
+  # continue-on-error is deliberately NOT set: a red nightly is the signal.
+  # -------------------------------------------------------------------
+  suites:
+    name: ${{ matrix.suite }} ${{ matrix.shard }}/${{ matrix.of }}
+    needs: build
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {suite: consistency, shard: 0, of: 6}
+          - {suite: consistency, shard: 1, of: 6}
+          - {suite: consistency, shard: 2, of: 6}
+          - {suite: consistency, shard: 3, of: 6}
+          - {suite: consistency, shard: 4, of: 6}
+          - {suite: consistency, shard: 5, of: 6}
+          - {suite: coupling, shard: 0, of: 2}
+          - {suite: coupling, shard: 1, of: 2}
+          - {suite: waveform, shard: 0, of: 1}
+    env:
+      DEPS: ${{ github.workspace }}/deps
+      HYPRE_TAG:    v2.33.0
+      MFEM_TAG:     v4.10
+      YAMLCPP_TAG:  yaml-cpp-0.9.0
+      ADIOS2_TAG:   v2.10.2
+      # Hosted runners have 4 CPUs; allow a 4-rank job to start even if
+      # OpenMPI counts fewer usable slots, and keep it off shared-memory copy
+      # paths that are unavailable in the runner's container.
+      OMPI_MCA_rmaps_base_oversubscribe: "yes"
+      OMPI_MCA_btl_vader_single_copy_mechanism: none
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'main' || '' }}
+
+      - name: Install apt dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+              libopenmpi-dev openmpi-bin libhdf5-openmpi-dev libmetis-dev
+
+      # The libraries the executables link: the build job's cache, restored
+      # under the same key and never saved from here.
+      - name: Restore MFEM + hypre + yaml-cpp + ADIOS2
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.DEPS }}
+          key: deps-${{ runner.os }}-v5-hypre${{ env.HYPRE_TAG }}-mfem${{ env.MFEM_TAG }}-yamlcpp${{ env.YAMLCPP_TAG }}-adios2${{ env.ADIOS2_TAG }}
+          fail-on-cache-miss: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: semsws-bin
+
+      - name: Unpack the executables
+        run: |
+          tar -xzf semsws-bin.tgz
+          # A library the build job had and this runner lacks fails here,
+          # by name, instead of as a missing binary in every test.
+          if ldd build/src/semsws | grep 'not found'; then exit 1; fi
+
+      - name: Install Python test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest pytest-asyncio numpy scipy pyyaml h5py
+          python3 -m pip install -e ./driver
+
+      # `--build-dir ../build` is required: test/conftest.py defaults it to a
+      # path that is right for a different checkout layout.
+      - name: Run ${{ matrix.suite }}, shard ${{ matrix.shard }} of ${{ matrix.of }}
         working-directory: test
-        env:
-          OMPI_MCA_rmaps_base_oversubscribe: "yes"
-          OMPI_MCA_btl_vader_single_copy_mechanism: none
-        run: python3 -m pytest coupling -q --build-dir ../build
+        run: |
+          files=$(ls ${{ matrix.suite }}/test_*.py | sort \
+                  | awk -v n=${{ matrix.of }} -v k=${{ matrix.shard }} '(NR - 1) % n == k')
+          echo "$files"
+          python3 -m pytest $files -q --build-dir ../build
